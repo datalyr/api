@@ -53,6 +53,19 @@ await datalyr.trackPurchase('user_123', { value: 49.0, currency: 'USD' });
 await datalyr.close();
 ```
 
+Use the same `userId` your website or app passes to `identify()`. Calls with the same `userId` belong to one visitor.
+
+When a shopper's request triggers the event, pass their IP address and browser too. Ad platforms use them to match the sale:
+
+```javascript
+await datalyr.trackPurchase('user_123', { value: 49.0, currency: 'USD' }, {
+  ip: req.ip,
+  userAgent: req.headers['user-agent'],
+});
+```
+
+Do not pass them from a webhook: that request comes from the payment provider, not the shopper.
+
 Keep the API key on your server. Do not put it in browser or app code.
 
 ## Check it works

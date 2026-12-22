@@ -19,10 +19,10 @@ app.use(async (req, res, next) => {
     userId: req.user?.id,
     properties: {
       method: req.method,
-      path: req.path,
-      ip: req.ip,
-      userAgent: req.headers['user-agent']
-    }
+      path: req.path
+    },
+    ip: req.ip,
+    userAgent: req.headers['user-agent']
   });
   next();
 });
@@ -58,6 +58,11 @@ app.post('/api/purchase', async (req, res) => {
     value: amount,
     currency: 'USD',
     products
+  }, {
+    // The shopper's own IP address and browser. Behind a proxy, set Express's
+    // `trust proxy` so req.ip is the shopper and not the proxy.
+    ip: req.ip,
+    userAgent: req.headers['user-agent']
   });
 
   res.json({ success: true });

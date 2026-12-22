@@ -1,4 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto';
+import { isIP } from 'node:net';
 
 /** Why an event was dropped, passed to the onDrop hook. */
 export type DropReason =
@@ -49,10 +50,23 @@ export interface TrackEvent {
   context?: Record<string, any>;
   timestamp?: string;
   externalIds?: Record<string, string>;
+  ip?: string;
 }
 
-export interface TrackOptions {
+/** The shopper's own connection details, taken from the request your server received. */
+export interface ClientInfo {
+  /** The shopper's IP address (IPv4 or IPv6), never your server's. Anything that is not
+   *  one IP address is ignored. */
+  ip?: string;
+  /** The shopper's browser user agent: the `User-Agent` header of their request. */
+  userAgent?: string;
+}
+
+export interface TrackOptions extends ClientInfo {
+  /** Your own user id, the same one your site or app passes to `identify()`. With no
+   *  `anonymousId`, every call with the same `userId` belongs to one visitor. */
   userId?: string;
+  /** The visitor id from the browser or app. Always used when given. */
   anonymousId?: string;
   event: string;
   properties?: Record<string, any>;
@@ -114,6 +128,35 @@ function generateEventId(): string {
 // then cross-links into one merged identity, leaking traits across users).
 function generateAnonymousId(): string {
   return 'anon_' + randomUUID();
+}
+
+// Values that leak out of apps and templates in place of a real user id. Many people share
+// them, so they must never become one visitor: such a call still gets a fresh anonymous id.
+// Same list as DATALYR's server (BLOCKED_VALUES), compared trimmed and in lower case.
+const SHARED_USER_IDS = new Set([
+  '', 'null', 'undefined', 'nan', 'none', 'nil', '(null)', '(nil)',
+  'unknown', 'anonymous', 'n/a', 'na', 'false', 'true', '0', '-1',
+  'test', 'guest', 'user', 'email', 'admin', 'string',
+  '[object object]', '{{user_id}}', '${user_id}',
+  'default', 'anon', 'placeholder', 'user_id', 'userid', 'customer',
+  'anonymous_user', 'unknown_user', 'default_user', 'demo', '{{userid}}', '<user_id>',
+]);
+
+/** True when `userId` can stand for one person, so it can also name their visitor. */
+function namesOnePerson(userId: unknown): boolean {
+  return !!userId && !SHARED_USER_IDS.has(String(userId).trim().toLowerCase());
+}
+
+/** One IP address, or undefined. Node reports IPv4 clients of a dual-stack server as
+ *  `::ffff:203.0.113.9`; that prefix is removed. */
+function cleanIp(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const ip = value.trim().replace(/^::ffff:(?=\d+\.)/i, '');
+  return isIP(ip) ? ip : undefined;
+}
+
+function cleanUserAgent(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
 const SDK_VERSION = '1.4.0'; // keep in sync with package.json
@@ -358,6 +401,8 @@ export class Datalyr {
     let providedEventId: string | undefined;
     let providedTimestamp: string | Date | number | undefined;
     let providedExternalIds: Record<string, string> | undefined;
+    let ip: string | undefined;
+    let userAgent: string | undefined;
 
     if (typeof userIdOrOptions === 'object' && userIdOrOptions !== null) {
       // TrackOptions signature
@@ -368,12 +413,18 @@ export class Datalyr {
       providedEventId = userIdOrOptions.eventId;
       providedTimestamp = userIdOrOptions.timestamp;
       providedExternalIds = userIdOrOptions.externalIds;
+      ip = cleanIp(userIdOrOptions.ip);
+      userAgent = cleanUserAgent(userIdOrOptions.userAgent);
     } else {
       // Legacy signature: (userId, event, properties)
       userId = userIdOrOptions || undefined;
       eventName = event!;
       eventProperties = properties || {};
     }
+
+    // The server may store the userId as the visitor id, a text column. JavaScript callers
+    // pass database ids as numbers.
+    if (typeof userId === 'number' || typeof userId === 'bigint') userId = String(userId);
 
     // NEVER throw. An invalid event name from deep in caller business logic used to
     // throw out of this fire-and-forget promise → an ERR_UNHANDLED_REJECTION that crashed
@@ -397,25 +448,29 @@ export class Datalyr {
       return;
     }
 
-    // use the caller-provided anonymousId, else a FRESH one per call — NEVER a
-    // shared instance value (that merged distinct end-users tracked from one server
-    // process into a single identity). A call with neither userId nor anonymousId can't
-    // be stitched to a user server-side; warn once so the integrator passes an id.
+    // The caller's anonymousId always wins. Without one, a call with a real userId carries
+    // NO anonymous id: the server then uses the userId as the visitor, so the user's calls
+    // stay together (a fresh id per call made every call a new visitor). Only a call that
+    // names nobody gets a FRESH id — NEVER a shared instance value (that merged distinct
+    // end-users tracked from one server process into a single identity). A call with
+    // neither userId nor anonymousId can't be stitched to a user server-side; warn once so
+    // the integrator passes an id.
     if (!userId && !providedAnonymousId && !this.warnedNoId) {
       this.warnedNoId = true;
       console.warn('[Datalyr] track() called with neither userId nor anonymousId. Pass one per end-user — anonymous server-side events can\'t be stitched across calls, and a shared id would merge users.');
     }
-    const anonymousId = providedAnonymousId || generateAnonymousId();
+    const anonymousId = providedAnonymousId || (namesOnePerson(userId) ? undefined : generateAnonymousId());
 
     // Include anonymous_id in properties for attribution
     const enrichedProperties = {
       ...eventProperties,
-      anonymous_id: anonymousId
+      ...(anonymousId ? { anonymous_id: anonymousId } : {})
     };
 
     const trackEvent: TrackEvent = {
       userId: userId || undefined,
-      anonymousId: anonymousId,  // Always include for identity resolution
+      ...(anonymousId ? { anonymousId } : {}),
+      ...(ip ? { ip } : {}),
       // Person contract : declared namespaces ride the envelope top-level;
       // the ingest worker classifies + preserves them for identity joining.
       ...(providedExternalIds && typeof providedExternalIds === 'object'
@@ -431,7 +486,8 @@ export class Datalyr {
         library: '@datalyr/api',
         version: SDK_VERSION,
         source: 'api',
-        schema_version: 1 // versioned-envelope stamp
+        schema_version: 1, // versioned-envelope stamp
+        ...(userAgent ? { userAgent } : {})
       },
       // honor a caller-supplied timestamp (ingest reads `event.timestamp || now`),
       // so delayed webhook replays land on the day the event happened, not the replay day.
@@ -441,7 +497,7 @@ export class Datalyr {
     this.enqueue(trackEvent);
   }
 
-  async identify(userId: string, traits?: any, anonymousId?: string): Promise<void> {
+  async identify(userId: string, traits?: any, anonymousId?: string, client?: ClientInfo): Promise<void> {
     // warn-and-drop, never throw (see track()).
     if (!userId) {
       this.warnOnce('identify_user_id', '[Datalyr] identify() requires a userId; call dropped.');
@@ -449,9 +505,8 @@ export class Datalyr {
       return;
     }
     // Route through the options form so a caller-provided anonymousId is honored.
-    // track() stamps anonymous_id itself — no need to inject the (formerly shared) one.
     // Traits stay flat (not wrapped in $set) so the user-properties-updater extracts them.
-    return this.track({ userId, anonymousId, event: '$identify', properties: { ...traits } });
+    return this.track({ userId, anonymousId, event: '$identify', properties: { ...traits }, ip: client?.ip, userAgent: client?.userAgent });
   }
 
   async alias(newUserId: string, previousId?: string, anonymousId?: string): Promise<void> {
@@ -461,13 +516,10 @@ export class Datalyr {
       this.notifyDrop([{ event: '$alias' } as TrackEvent], 'validation_error');
       return;
     }
-    // Resolve the anon up front so the event's anonymousId and previous_id line up
-    // (and so previous_id isn't a different freshly-generated id than the event carries).
-    const anon = anonymousId || generateAnonymousId();
-    const prev = previousId || anon;
+    const prev = previousId || anonymousId || generateAnonymousId();
     return this.track({
       userId: newUserId,
-      anonymousId: anon,
+      anonymousId,
       event: '$alias',
       // Emit BOTH snake_case AND camelCase: the ingest $alias link builder reads
       // eventData.previousId / eventData.userId (camelCase), so without these keys the
@@ -476,12 +528,12 @@ export class Datalyr {
     });
   }
 
-  async page(userId: string, name?: string, properties?: any, anonymousId?: string): Promise<void> {
+  async page(userId: string, name?: string, properties?: any, anonymousId?: string, client?: ClientInfo): Promise<void> {
     // `name` goes in properties.name only. It used to be copied into properties.url when no
     // url was passed, which recorded a page name (e.g. "Pricing") as the page URL. Pass
     // `properties.url` for the real URL.
     const props: Record<string, any> = { name, ...properties };
-    return this.track({ userId: userId || undefined, anonymousId, event: '$pageview', properties: props });
+    return this.track({ userId: userId || undefined, anonymousId, event: '$pageview', properties: props, ip: client?.ip, userAgent: client?.userAgent });
   }
 
   /**
@@ -506,8 +558,8 @@ export class Datalyr {
    * so this stamps `value` and (defensively) requires it to be a FINITE number. A NaN /
    * Infinity / non-number value would land as $0 or corrupt revenue rollups, so it is
    * warned-and-dropped rather than sent. `opts` forwards eventId (webhook idempotency),
-   * timestamp (backdating) and externalIds (see TrackEvent.externalIds)
-   * exactly like track(); externalIds is sent only when passed.
+   * timestamp (backdating), externalIds (see TrackEvent.externalIds), ip and userAgent
+   * exactly like track(); each is sent only when passed.
    */
   async trackPurchase(
     userId: string | null,
@@ -518,7 +570,7 @@ export class Datalyr {
       timestamp?: string | Date | number;
       /** Same as track()'s `externalIds` (see TrackEvent.externalIds for which namespaces join a user). */
       externalIds?: Record<string, string>;
-    }
+    } & ClientInfo
   ): Promise<void> {
     const value = purchase?.value;
     if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -533,6 +585,8 @@ export class Datalyr {
       eventId: opts?.eventId,
       timestamp: opts?.timestamp,
       externalIds: opts?.externalIds,
+      ip: opts?.ip,
+      userAgent: opts?.userAgent,
       properties: { ...purchase, value, currency: (purchase.currency || 'USD').toUpperCase() }
     });
   }

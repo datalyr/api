@@ -445,9 +445,28 @@ async function main() {
         () => c.track({ userId: shared as any, event: 'x' }),
         () => c.track({ userId: shared as any, event: 'x' }),
       );
-      assert(pair.length === 2 && pair.every((e) => /^anon_[0-9a-f-]{36}$/.test(e.anonymousId)) && pair[0].anonymousId !== pair[1].anonymousId,
-        `VISITOR: the shared id ${JSON.stringify(shared)} never becomes one visitor`);
+      assert(pair.length === 2 && pair.every((e) => !('userId' in e) && /^anon_[0-9a-f-]{36}$/.test(e.anonymousId)) && pair[0].anonymousId !== pair[1].anonymousId,
+        `VISITOR: the shared id ${JSON.stringify(shared)} is not sent, and never becomes one visitor`);
     }
+
+    const guest = await send(
+      () => c.track('guest', 'x'), () => c.track(0 as any, 'x'), () => c.track(NaN as any, 'x'),
+      () => c.track({ userId: NaN as any, event: 'x' }), () => c.track({ userId: 0 as any, event: 'x' }),
+      () => c.identify('guest', { email: 'a@b.co' }), () => c.page('guest', 'Home'), () => c.group('guest', 'org_1'),
+      () => c.trackPurchase('guest', { value: 1 }), () => c.trackPurchase(0 as any, { value: 1 }),
+      () => c.track({ userId: 'guest', anonymousId: 'null', event: 'x' }),
+    );
+    assert(guest.length === 11 && guest.every((e) => !('userId' in e)) && new Set(guest.map((e) => e.anonymousId)).size === 11,
+      `VISITOR: no method sends 0, NaN or a placeholder as a user id, and none is lost (got ${JSON.stringify(guest.map((e) => [e.userId, e.anonymousId]))})`);
+    assert(!/"(guest|NaN|0|null)"/.test(JSON.stringify(guest)), 'VISITOR: a placeholder is nowhere in the event');
+
+    const kept = await send(() => c.track({ userId: 'guest', anonymousId: 'anon_web', event: 'x' }), () => c.track({ userId: 'user_1', anonymousId: 'null', event: 'x' }));
+    assert(kept[0].anonymousId === 'anon_web' && !('userId' in kept[0]) && kept[1].userId === 'user_1' && !('anonymousId' in kept[1]),
+      'VISITOR: a real id next to a placeholder is kept');
+
+    const aliases = await send(() => c.alias('guest', 'old_id'), () => c.alias('user_1', 'guest'));
+    assert(aliases.length === 1 && aliases[0].userId === 'user_1' && /^anon_/.test(aliases[0].properties.previousId),
+      'VISITOR: alias() never joins a placeholder to a person');
 
     const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)';
     const seen = await send(
@@ -465,6 +484,15 @@ async function main() {
     );
     assert(bad.slice(0, 5).every((e) => !('ip' in e) && !('userAgent' in e.context)) && bad[5].ip === '2001:db8::1',
       'CLIENT: a value that is not one IP address, and a blank user agent, are left out; IPv6 is kept');
+
+    const local = ['127.0.0.1', '::1', '10.0.0.5', '172.16.0.1', '172.31.255.255', '192.168.1.4', '169.254.169.254', '100.64.0.1',
+      '0.0.0.0', '255.255.255.255', '224.0.0.1', '::', 'fd00::1', 'fe80::1', 'fe80::1%en0', 'ff02::1', '::ffff:10.0.0.5', '::ffff:127.0.0.1', '::ffff:7f00:1', '::FFFF:0a00:0005'];
+    const priv = await send(...local.map((ip) => () => c.track({ userId: 'u', event: 'x', ip })));
+    assert(priv.length === local.length && priv.every((e) => !('ip' in e)),
+      `CLIENT: loopback, private and reserved addresses are left out (got ${JSON.stringify(priv.map((e) => e.ip))})`);
+    const pub = ['8.8.8.8', '172.15.0.1', '172.32.0.1', '100.128.0.1', '2606:4700:4700::1111'];
+    const ok = await send(...pub.map((ip) => () => c.track({ userId: 'u', event: 'x', ip })));
+    assert(ok.every((e, i) => e.ip === pub[i]), 'CLIENT: public addresses next to those ranges are kept');
     await c.close();
   }
 

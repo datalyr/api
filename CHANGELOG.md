@@ -11,13 +11,17 @@ All notable changes to this project will be documented in this file.
   DATALYR uses the `userId` as the visitor. An `anonymousId` you pass is always used, as
   before. Events already stored do not change.
 - A `userId` that many people share (`"0"`, `"null"`, `"guest"`, `"undefined"` and similar)
-  still gets a new anonymous id per call, so those people are never one visitor.
+  is no longer sent as a user id. The event is still sent, with a new anonymous id per
+  call, so those people never share one visitor or one profile. The same values are ignored
+  as `anonymousId`, and `alias()` ignores them on either side. `0` and `NaN` passed as
+  numbers are still not sent.
 - `alias(newUserId, previousId)` no longer adds a made-up anonymous id.
 
 ### Added
 - `ip` and `userAgent` on `track()` and in the options of `trackPurchase()`, and as a last
   argument `{ ip, userAgent }` on `identify()` and `page()`. Pass the shopper's own values
-  from the request your server received. A value that is not one IP address is left out.
+  from the request your server received. A value that is not one public IP
+  address is left out, including loopback and private addresses.
 - The `ClientInfo` type.
 
 ### Changed

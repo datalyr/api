@@ -1,5 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 
 /** Why an event was dropped, passed to the onDrop hook. */
 export type DropReason =
@@ -55,8 +55,8 @@ export interface TrackEvent {
 
 /** The shopper's own connection details, taken from the request your server received. */
 export interface ClientInfo {
-  /** The shopper's IP address (IPv4 or IPv6), never your server's. Anything that is not
-   *  one IP address is ignored. */
+  /** The shopper's IP address (IPv4 or IPv6), never your server's or your proxy's. Anything
+   *  that is not one public IP address is ignored. */
   ip?: string;
   /** The shopper's browser user agent: the `User-Agent` header of their request. */
   userAgent?: string;
@@ -64,7 +64,8 @@ export interface ClientInfo {
 
 export interface TrackOptions extends ClientInfo {
   /** Your own user id, the same one your site or app passes to `identify()`. With no
-   *  `anonymousId`, every call with the same `userId` belongs to one visitor. */
+   *  `anonymousId`, every call with the same `userId` belongs to one visitor. A placeholder
+   *  many people share ("guest", "0", "null") is not sent. */
   userId?: string;
   /** The visitor id from the browser or app. Always used when given. */
   anonymousId?: string;
@@ -131,7 +132,8 @@ function generateAnonymousId(): string {
 }
 
 // Values that leak out of apps and templates in place of a real user id. Many people share
-// them, so they must never become one visitor: such a call still gets a fresh anonymous id.
+// them, so none is sent as a user id or visitor id: DATALYR would file every such person
+// under one profile. The call is still sent, with a fresh anonymous id.
 // Same list as DATALYR's server (BLOCKED_VALUES), compared trimmed and in lower case.
 const SHARED_USER_IDS = new Set([
   '', 'null', 'undefined', 'nan', 'none', 'nil', '(null)', '(nil)',
@@ -142,17 +144,39 @@ const SHARED_USER_IDS = new Set([
   'anonymous_user', 'unknown_user', 'default_user', 'demo', '{{userid}}', '<user_id>',
 ]);
 
-/** True when `userId` can stand for one person, so it can also name their visitor. */
-function namesOnePerson(userId: unknown): boolean {
-  return !!userId && !SHARED_USER_IDS.has(String(userId).trim().toLowerCase());
+/** True for a value on the list above. An absent value is not one. */
+function isSharedId(id: unknown): boolean {
+  return id != null && SHARED_USER_IDS.has(String(id).trim().toLowerCase());
 }
 
-/** One IP address, or undefined. Node reports IPv4 clients of a dual-stack server as
+/** The id if it can stand for one person, else undefined. Database ids passed as numbers
+ *  become text; 0 and NaN are no id, and are dropped before that conversion. */
+function personalId(id: unknown): string | undefined {
+  if (!id || isSharedId(id)) return undefined;
+  return typeof id === 'number' || typeof id === 'bigint' ? String(id) : id as string;
+}
+
+// Addresses that are never a shopper's: this machine, private networks, carrier NAT,
+// link-local, multicast and reserved. Behind a proxy that is what a server sees.
+const NOT_PUBLIC = new BlockList();
+for (const [net, bits] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
+  ['172.16.0.0', 12], ['192.168.0.0', 16], ['224.0.0.0', 4], ['240.0.0.0', 4],
+] as const) NOT_PUBLIC.addSubnet(net, bits, 'ipv4');
+for (const [net, bits] of [
+  ['::', 128], ['::1', 128], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8],
+] as const) NOT_PUBLIC.addSubnet(net, bits, 'ipv6');
+
+/** One public IP address, or undefined. Node reports IPv4 clients of a dual-stack server as
  *  `::ffff:203.0.113.9`; that prefix is removed. */
 function cleanIp(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const ip = value.trim().replace(/^::ffff:(?=\d+\.)/i, '');
-  return isIP(ip) ? ip : undefined;
+  const family = isIP(ip);
+  // An IPv4 address still in IPv6 form (`::ffff:7f00:1`) is checked against the IPv4 list
+  // too. An address with a zone (`fe80::1%en0`) only means something on one machine.
+  if (!family || ip.includes('%') || NOT_PUBLIC.check(ip, family === 6 ? 'ipv6' : 'ipv4')) return undefined;
+  return ip;
 }
 
 function cleanUserAgent(value: unknown): string | undefined {
@@ -422,9 +446,12 @@ export class Datalyr {
       eventProperties = properties || {};
     }
 
-    // The server may store the userId as the visitor id, a text column. JavaScript callers
-    // pass database ids as numbers.
-    if (typeof userId === 'number' || typeof userId === 'bigint') userId = String(userId);
+    // A placeholder names nobody: it is not sent, as a user id or as a visitor id.
+    if ((userId && isSharedId(userId)) || (providedAnonymousId && isSharedId(providedAnonymousId))) {
+      this.warnOnce('shared_id', '[Datalyr] a placeholder such as "guest" or "0" was passed as an id and was not sent. Leave userId out when the person is not signed in.');
+    }
+    userId = personalId(userId);
+    providedAnonymousId = personalId(providedAnonymousId);
 
     // NEVER throw. An invalid event name from deep in caller business logic used to
     // throw out of this fire-and-forget promise → an ERR_UNHANDLED_REJECTION that crashed
@@ -459,7 +486,7 @@ export class Datalyr {
       this.warnedNoId = true;
       console.warn('[Datalyr] track() called with neither userId nor anonymousId. Pass one per end-user — anonymous server-side events can\'t be stitched across calls, and a shared id would merge users.');
     }
-    const anonymousId = providedAnonymousId || (namesOnePerson(userId) ? undefined : generateAnonymousId());
+    const anonymousId = providedAnonymousId || (userId ? undefined : generateAnonymousId());
 
     // Include anonymous_id in properties for attribution
     const enrichedProperties = {
@@ -511,12 +538,14 @@ export class Datalyr {
 
   async alias(newUserId: string, previousId?: string, anonymousId?: string): Promise<void> {
     // warn-and-drop, never throw.
-    if (!newUserId) {
-      this.warnOnce('alias_user_id', '[Datalyr] alias() requires a newUserId; call dropped.');
+    // A placeholder on either side would join strangers to one person.
+    if (!personalId(newUserId)) {
+      this.warnOnce('alias_user_id', '[Datalyr] alias() requires a newUserId that names one person; call dropped.');
       this.notifyDrop([{ event: '$alias' } as TrackEvent], 'validation_error');
       return;
     }
-    const prev = previousId || anonymousId || generateAnonymousId();
+    newUserId = personalId(newUserId)!;
+    const prev = personalId(previousId) || personalId(anonymousId) || generateAnonymousId();
     return this.track({
       userId: newUserId,
       anonymousId,

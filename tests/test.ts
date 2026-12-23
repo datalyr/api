@@ -432,9 +432,9 @@ async function main() {
       'VISITOR: a numeric userId is sent as text');
 
     // What JavaScript callers can pass by mistake: no throw, and never an event without any id.
-    const odd = await send(...[Object.create(null), { toString() { throw new Error('no text'); } }, Symbol('x'), () => 'x', {}]
+    const odd = await send(...[Object.create(null), { toString() { throw new Error('no text'); } }, Symbol('x'), () => 'x', {}, Promise.resolve('user_1')]
       .map((id) => () => c.track({ userId: id as any, event: 'x' })));
-    assert(odd.length === 5 && odd.every((e) => !('userId' in e) && /^anon_/.test(e.anonymousId)),
+    assert(odd.length === 6 && odd.every((e) => !('userId' in e) && /^anon_/.test(e.anonymousId)),
       `VISITOR: an id that has no text form is left out, and the event is sent (got ${JSON.stringify(odd.map((e) => [e.userId, e.anonymousId]))})`);
     const dbId = await send(() => c.track({ userId: { toString: () => '65f0c1', toJSON: () => '65f0c1' } as any, event: 'x' }));
     assert(dbId[0].userId === '65f0c1' && !('anonymousId' in dbId[0]), 'VISITOR: a database id object is sent as its text');
@@ -448,7 +448,7 @@ async function main() {
     assert(wins.length === 4 && wins.every((e) => e.anonymousId === 'anon_web' && e.properties.anonymous_id === 'anon_web' && e.userId === 'user_1'),
       'VISITOR: an explicit anonymousId always wins');
 
-    for (const shared of ['0', 'null', 'NULL', ' guest ', 'undefined', 'anonymous', '-1', '', '   ', null, 0]) {
+    for (const shared of ['0', '[object Object]', 'null', 'NULL', ' guest ', 'undefined', 'anonymous', '-1', '', '   ', null, 0]) {
       const pair = await send(
         () => c.track({ userId: shared as any, event: 'x' }),
         () => c.track({ userId: shared as any, event: 'x' }),

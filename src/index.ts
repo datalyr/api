@@ -124,17 +124,23 @@ const SHARED_USER_IDS = new Set([
   '', 'null', 'undefined', 'nan', 'none', 'nil', '(null)', '(nil)',
   'unknown', 'anonymous', 'n/a', 'na', 'false', 'true', '0', '-1',
   'test', 'guest', 'user', 'email', 'admin', 'string',
-  '[object object]', '{{user_id}}', '${user_id}',
+  '{{user_id}}', '${user_id}',
   'default', 'anon', 'placeholder', 'user_id', 'userid', 'customer',
   'anonymous_user', 'unknown_user', 'default_user', 'demo', '{{userid}}', '<user_id>',
 ]);
 
 /** True for a value on the list above, and for one that cannot be sent as an id at all: an
- *  object that has no text form, a function or a symbol. An absent value is not one. */
+ *  object that has no text form (a promise without its `await`), a function or a symbol. An
+ *  absent value is not one. */
 function isSharedId(id: unknown): boolean {
   if (id == null) return false;
   if (typeof id === 'function' || typeof id === 'symbol') return true;
-  try { return SHARED_USER_IDS.has(String(id).trim().toLowerCase()); } catch { return true; }
+  try {
+    const text = String(id).trim().toLowerCase();
+    return SHARED_USER_IDS.has(text) || text.startsWith('[object ');
+  } catch {
+    return true;
+  }
 }
 
 /** The id if it can stand for one person, else undefined. Database ids passed as numbers

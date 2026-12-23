@@ -116,21 +116,6 @@ export interface PurchaseProperties {
   [key: string]: any;
 }
 
-// use node:crypto randomUUID unconditionally (GA since Node 14.17). The old
-// global-`crypto` guard fell back to a weak Math.random id on Node <19, and eventId is
-// the SERVER dedup key — a collision there is silent data loss.
-function generateEventId(): string {
-  return randomUUID();
-}
-
-// A FRESH anonymous id, generated PER CALL — never a shared instance value. This is the
-// fix for a single long-lived server process tracking many distinct end-users
-// must not stamp them all with one anonymous_id (which the ingest identity-resolution
-// then cross-links into one merged identity, leaking traits across users).
-function generateAnonymousId(): string {
-  return 'anon_' + randomUUID();
-}
-
 // Values that leak out of apps and templates in place of a real user id. Many people share
 // them, so none is sent as a user id or visitor id: DATALYR would file every such person
 // under one profile. The call is still sent, with a fresh anonymous id.
@@ -181,6 +166,21 @@ function cleanIp(value: unknown): string | undefined {
 
 function cleanUserAgent(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+// use node:crypto randomUUID unconditionally (GA since Node 14.17). The old
+// global-`crypto` guard fell back to a weak Math.random id on Node <19, and eventId is
+// the SERVER dedup key — a collision there is silent data loss.
+function generateEventId(): string {
+  return randomUUID();
+}
+
+// A FRESH anonymous id, generated PER CALL — never a shared instance value. This is the
+// fix for a single long-lived server process tracking many distinct end-users
+// must not stamp them all with one anonymous_id (which the ingest identity-resolution
+// then cross-links into one merged identity, leaking traits across users).
+function generateAnonymousId(): string {
+  return 'anon_' + randomUUID();
 }
 
 const SDK_VERSION = '1.4.0'; // keep in sync with package.json

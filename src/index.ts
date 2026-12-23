@@ -19,6 +19,9 @@ export interface DatalyrConfig {
   timeout?: number;
   retryLimit?: number;
   maxQueueSize?: number;
+  /** How many requests may be open at once, one event each. Default 10; 1 to 100. Raise it,
+   *  with maxQueueSize, for a server that tracks more than about 100 events a second. */
+  maxConcurrentRequests?: number;
   /** Max ms close() will spend draining the queue before giving up. Default 30000.
    *  Must be >= worst-case retry time (sendEvent backoff is up to ~7s for 3 retries),
    *  or close() drops events still mid-retry. */
@@ -188,6 +191,9 @@ export class Datalyr {
   private timeout: number;
   private retryLimit: number;
   private maxQueueSize: number;
+  private maxConcurrentRequests: number;
+  private openRequests = 0;
+  private waitingForSlot: Array<() => void> = []; // sends waiting for a free slot, oldest first
   private closeTimeout: number;
   private flushTimeout: number;
   private maxRetryDuration: number;
@@ -227,6 +233,7 @@ export class Datalyr {
       this.timeout = 10000;
       this.retryLimit = 3;
       this.maxQueueSize = 1000;
+      this.maxConcurrentRequests = 10;
       this.closeTimeout = 30000;
       this.flushTimeout = 30000;
       this.maxRetryDuration = 3_600_000;
@@ -239,6 +246,7 @@ export class Datalyr {
       this.timeout = config.timeout || 10000;
       this.retryLimit = config.retryLimit ?? 3;
       this.maxQueueSize = config.maxQueueSize || 1000;
+      this.maxConcurrentRequests = config.maxConcurrentRequests || 10;
       this.closeTimeout = config.closeTimeout ?? 30000;
       this.flushTimeout = config.flushTimeout ?? 30000;
       this.maxRetryDuration = config.maxRetryDuration ?? 3_600_000;
@@ -261,6 +269,8 @@ export class Datalyr {
     if (this.timeout > 60000) this.timeout = 60000;
     if (this.maxQueueSize < 100) this.maxQueueSize = 100;
     if (this.maxQueueSize > 10000) this.maxQueueSize = 10000;
+    if (!(this.maxConcurrentRequests >= 1)) this.maxConcurrentRequests = 1;
+    if (this.maxConcurrentRequests > 100) this.maxConcurrentRequests = 100;
     // flushInterval was never validated — 0/negative/NaN makes setInterval
     // busy-loop. (The `|| 10000` above only catches 0/undefined, not negatives.)
     if (!(this.flushInterval >= 1000)) this.flushInterval = 10000;
@@ -728,28 +738,23 @@ export class Datalyr {
       console.log(`[Datalyr] Flushing ${events.length} events`);
     }
 
-    // this is a CONCURRENCY window (10 events in parallel), NOT a single batched
-    // HTTP request — one POST per event. (Real payload batching is gated on the ingest
-    // `/batch` endpoint, currently disabled.)
-    const batchSize = 10;
+    // One POST per event, at most maxConcurrentRequests open at once (see takeSlot). Every
+    // event starts as soon as a slot is free. They used to go in groups of ten that waited
+    // for their slowest member, so one event waiting for a retry held up all behind it.
     let failed = 0;
     let refused = 0;
 
-    for (let i = 0; i < events.length; i += batchSize) {
-      const batch = events.slice(i, i + batchSize);
-      const promises = batch.map(event =>
-        this.sendEvent(event).then(
-          () => { this.inFlight--; this.retryState.delete(event); },
-          (err: any) => {
-            // Settled: no longer in flight before the keep/drop decision (the cap counts it again if kept).
-            this.inFlight--;
-            failed++;
-            if (err?.permanent && !err.auth) refused++;
-            this.handleFailure(event, err);
-          })
-      );
-      await Promise.allSettled(promises);
-    }
+    await Promise.all(events.map(event =>
+      this.sendEvent(event).then(
+        () => { this.inFlight--; this.retryState.delete(event); },
+        (err: any) => {
+          // Settled: no longer in flight before the keep/drop decision (the cap counts it again if kept).
+          this.inFlight--;
+          failed++;
+          if (err?.permanent && !err.auth) refused++;
+          this.handleFailure(event, err);
+        })
+    ));
 
     if (failed > 0 && this.debug) {
       console.error(`[Datalyr] ${failed} events failed to send this flush`);
@@ -817,7 +822,21 @@ export class Datalyr {
     }
   }
 
+  // Wait until fewer than maxConcurrentRequests are open. A slot is held for one request
+  // only, never while an event waits to be retried.
+  private async takeSlot(): Promise<void> {
+    if (this.openRequests < this.maxConcurrentRequests) this.openRequests++;
+    else await new Promise<void>((resolve) => this.waitingForSlot.push(resolve));
+  }
+
+  private freeSlot(): void {
+    const next = this.waitingForSlot.shift();
+    if (next) next(); // the slot passes on, so openRequests does not change
+    else this.openRequests--;
+  }
+
   private async sendEvent(event: TrackEvent, retryCount = 0): Promise<void> {
+    await this.takeSlot();
     // The abort timer runs until the answer's body is read, not only until its headers
     // arrive: a server that sends headers and then stalls used to hold the send, and every
     // event behind it, for minutes. It is cleared however the send ends, so it never delays
@@ -874,8 +893,10 @@ export class Datalyr {
         }
       }
       clearTimeout(timeoutId);
+      this.freeSlot();
     } catch (error: any) {
       clearTimeout(timeoutId);
+      this.freeSlot();
       // Final answers are decided by the flush layer, never retried here.
       if (error && error.permanent) {
         if (this.debug) {

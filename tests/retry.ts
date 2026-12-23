@@ -310,6 +310,25 @@ async function main() {
     assert(handed.length === 100 && new Set(handed).size === 100, `hanging server: those ten follow when they fail, without another try (${handed.length})`);
   }
 
+  // ---- A hook that calls flush() while close() gives up strands nothing ----
+  {
+    (globalThis as any).fetch = async (_u: string, opts: any) => {
+      const { event } = JSON.parse(opts.body);
+      if (event === 'hangs') return new Promise((_res, rej) => opts.signal.addEventListener('abort', () => rej(new Error('aborted'))));
+      return answer(503, event === 'later' ? { 'Retry-After': '9' } : {});
+    };
+    const handed: string[] = [];
+    const dl = new Datalyr({ ...base, retryLimit: 1, timeout: 6000, closeTimeout: 3000,
+      onError: () => { void dl.flush(); }, onDrop: (events) => handed.push(...events.map((e) => e.event)) });
+    for (const event of ['hangs', 'later', 'a', 'b', 'c', 'd', 'e']) await dl.track({ userId: 'u', event });
+    void dl.flush();
+    const c = await dl.close();
+    // One request to the failing server may still be open as well.
+    assert(c.unsent === 7 && handed.length >= 5, `flush() in onError during close(): what has no open request is handed over at once (${handed.length} of ${c.unsent})`);
+    await new Promise((r) => setTimeout(r, 4000));
+    assert(handed.length === 7 && new Set(handed).size === 7, `flush() in onError during close(): nothing is stranded (${handed.length} of 7)`);
+  }
+
   // ---- Events that always fail do not keep a good one from its first try ----
   {
     let good = 0;
@@ -329,13 +348,13 @@ async function main() {
   // ---- A flush() after every track(), as a serverless handler does, stays cheap ----
   {
     (globalThis as any).fetch = async () => { await new Promise((r) => setTimeout(r, 5)); return answer(200); };
-    const dl = new Datalyr({ ...base, maxQueueSize: 5000 });
+    const dl = new Datalyr({ ...base, maxQueueSize: 4000 });
     const t0 = realNow();
     const all: Array<Promise<{ unsent: number }>> = [];
-    for (let i = 0; i < 1500; i++) { void dl.track({ userId: 'u', event: 'e' }); all.push(dl.flush()); }
+    for (let i = 0; i < 4000; i++) { void dl.track({ userId: 'u', event: 'e' }); all.push(dl.flush()); }
     const blocked = realNow() - t0;
     await Promise.all(all);
-    assert(blocked < 1500 && dl.getStats().inFlight + dl.getStats().queued === 0, `1,500 track() and flush() pairs at once: ${blocked} ms before the first answer, all sent`);
+    assert(blocked < 3000 && dl.getStats().inFlight + dl.getStats().queued === 0, `4,000 track() and flush() pairs at once: ${blocked} ms before the first answer, all sent`);
     await dl.close();
   }
 

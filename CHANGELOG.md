@@ -16,12 +16,13 @@ before you update: visitor counts can go down.
 - **Placeholder ids are no longer sent as a `userId` or `anonymousId`.** Many people share
   values such as `"0"`, `"null"`, `"undefined"`, `"guest"`, `"anonymous"`, `"test"`,
   `"demo"`, `"admin"` and `"customer"`. The event is still sent, with a new anonymous id per
-  call and a warning in the log. `alias()` drops a call with one of them as either id. If a
+  call and a warning in the log. `alias()` drops a call with one of them as
+  either id, unless you pass an `anonymousId` to use instead of a placeholder previous id. If a
   real user of yours has such an id, send another one for them.
 - `alias(newUserId, previousId)` no longer adds a made-up anonymous id.
-- **One failing send held up every event behind it.** Events went out in groups of ten that
-  waited for their slowest member, so an event waiting for a retry stopped the rest. Each
-  event now starts as soon as a request is free.
+- **One failing send held up every event behind it**, for up to several seconds per retry,
+  and `flush()` could return without trying them. An event that waits for a retry no longer
+  stops the others.
 - **An event that cannot be written as JSON was retried for an hour.** A `BigInt` or a
   circular object in `properties` kept failing and held `close()` for its whole
   `closeTimeout`. It is now dropped at once with `onDrop(events, 'validation_error')`.
@@ -31,7 +32,7 @@ before you update: visitor counts can go down.
 - **`timeout` did not cover reading the answer.** A server that sent headers and then
   stalled held that event, and every event queued behind it, for minutes.
 - `flush()` returned without sending events that were queued while the server was refusing
-  an earlier one (a `4xx`).
+  an earlier one (a `4xx` other than `401` and `403`).
 - `examples/stripe-webhook.js` sent failed payments and plan prices as `amount`, which
   DATALYR reads as money received. It also divided yen and other currencies without decimals
   by 100, recorded checkouts that were not paid yet, and could send a DATALYR visitor id as
@@ -45,7 +46,7 @@ before you update: visitor counts can go down.
 - `ip` and `userAgent` on `track()` and in the options of `trackPurchase()`, and as a last
   argument `{ ip, userAgent }` on `identify()` and `page()`. Pass the shopper's own values
   from the request your server received. A value that is not one public IP
-  address is left out, including loopback, private and reserved addresses.
+  address is left out, including loopback, private, link-local and multicast addresses.
 - `maxConcurrentRequests`: how many requests may be open at once (default 10, as before; 1 to
   100). Raise it, together with `maxQueueSize`, for a server that tracks more than about 100
   events a second.
@@ -55,6 +56,11 @@ before you update: visitor counts can go down.
 - `anonymousId` and `properties.anonymous_id` are absent from the event passed to `onError`
   and `onDrop` when you pass only a `userId`.
 - A numeric `userId` is sent as text.
+- While the server is down (ten temporary failures in a row), the client sends two requests a
+  second, without quick retries, until one gets through. Nothing is dropped sooner.
+- Events can arrive in a different order when some sends fail. Each has its own `timestamp`.
+- `onDrop` gets the amount and event id of a purchase that is dropped as invalid.
+- An `onError` hook that edits the event no longer changes what a retry sends.
 
 ## [1.4.0] - 2026-11-25
 

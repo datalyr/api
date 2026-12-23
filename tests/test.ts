@@ -145,7 +145,7 @@ async function main() {
   assert(calls0 === 1, `review M3: retryLimit:0 honored — 1 attempt, no retries (got ${calls0}; would be 4 if coerced to 3)`);
   await dl0.close();
 
-  // ---- 9.D.1: caller-supplied eventId is the wire event id (webhook idempotency) ----
+  // ---- caller-supplied eventId is the wire event id (webhook idempotency) ----
   const sentE: any[] = [];
   mockFetch(sentE);
   const dle = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000 });
@@ -158,14 +158,14 @@ async function main() {
   const byEvt = (n: string) => sentE.filter((e) => e.event === n);
   assert(byEvt('purchase').length === 2 &&
     byEvt('purchase')[0].eventId === 'evt_stripe_123' && byEvt('purchase')[1].eventId === 'evt_stripe_123',
-    '9.D.1: caller eventId used VERBATIM — a redelivery carries the SAME wire event id (server dedups)');
+    'caller eventId used VERBATIM — a redelivery carries the SAME wire event id (server dedups)');
   const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   assert(uuidRe.test(byEvt('no_id_given')[0].eventId),
-    '9.D.1: omitted eventId still gets a random UUID (behavior unchanged)');
+    'omitted eventId still gets a random UUID (behavior unchanged)');
   assert(uuidRe.test(byEvt('bad_id_number')[0].eventId) && uuidRe.test(byEvt('bad_id_empty')[0].eventId),
-    '9.D.1: non-string/empty eventId is IGNORED (uuid fallback, no throw)');
+    'non-string/empty eventId is IGNORED (uuid fallback, no throw)');
 
-  // ---- 9.D.5: caller-supplied timestamp is honored (delayed webhook replays) ----
+  // ---- caller-supplied timestamp is honored (delayed webhook replays) ----
   const iso = '2026-07-01T12:34:56.000Z';
   await dle.track({ userId: 'u1', event: 'ts_iso', timestamp: iso });
   await dle.track({ userId: 'u1', event: 'ts_date', timestamp: new Date(iso) });
@@ -174,17 +174,17 @@ async function main() {
   await dle.track({ userId: 'u1', event: 'ts_invalid', timestamp: 'not a date' as any });
   await dle.flush();
   const one = (n: string) => sentE.find((e) => e.event === n);
-  assert(one('ts_iso').timestamp === iso, '9.D.5: ISO-string timestamp honored');
-  assert(one('ts_date').timestamp === iso, '9.D.5: Date timestamp honored');
+  assert(one('ts_iso').timestamp === iso, 'ISO-string timestamp honored');
+  assert(one('ts_date').timestamp === iso, 'Date timestamp honored');
   assert(one('ts_epoch_seconds').timestamp === new Date(1751373296 * 1000).toISOString(),
-    '9.D.5: epoch-seconds timestamp (e.g. Stripe event.created) interpreted as seconds');
+    'epoch-seconds timestamp (e.g. Stripe event.created) interpreted as seconds');
   assert(one('ts_epoch_ms').timestamp === new Date(1751373296000).toISOString(),
-    '9.D.5: epoch-milliseconds timestamp honored');
+    'epoch-milliseconds timestamp honored');
   assert(Math.abs(Date.parse(one('ts_invalid').timestamp) - Date.now()) < 60_000,
-    '9.D.5: invalid timestamp ignored — falls back to now (no throw)');
+    'invalid timestamp ignored — falls back to now (no throw)');
   await dle.close();
 
-  // ---- 9.D.4: invalid args warn-and-drop, NEVER throw (was ERR_UNHANDLED_REJECTION exit 1) ----
+  // ---- invalid args warn-and-drop, NEVER throw (was ERR_UNHANDLED_REJECTION exit 1) ----
   const sent94: any[] = []; mockFetch(sent94);
   const drops94: string[] = [];
   const dl94 = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000, onDrop: (_e, r) => drops94.push(r) });
@@ -196,13 +196,13 @@ async function main() {
     await dl94.alias('' as any);              // missing newUserId
     await dl94.group('u', '' as any);         // missing groupId
   } catch { threw94 = true; }
-  assert(!threw94, '9.D.4: invalid track/identify/alias/group never throw (no unhandled rejection)');
-  assert(sent94.length === 0, '9.D.4: invalid calls send nothing');
+  assert(!threw94, 'invalid track/identify/alias/group never throw (no unhandled rejection)');
+  assert(sent94.length === 0, 'invalid calls send nothing');
   assert(drops94.filter((r) => r === 'validation_error').length === 5,
-    `9.D.4: each of the 5 invalid calls fires onDrop('validation_error') (got ${drops94.filter((r) => r === 'validation_error').length})`);
+    `each of the 5 invalid calls fires onDrop('validation_error') (got ${drops94.filter((r) => r === 'validation_error').length})`);
   await dl94.close();
 
-  // ---- 9.D.3: post-close track() drops + onDrop('closed'); close() is idempotent ----
+  // ---- post-close track() drops + onDrop('closed'); close() is idempotent ----
   const sent93: any[] = []; mockFetch(sent93);
   const drops93: string[] = [];
   const dl93 = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000, onDrop: (_e, r) => drops93.push(r) });
@@ -211,10 +211,10 @@ async function main() {
   await dl93.close(); // idempotent — must not throw or restart the drain
   await dl93.track({ userId: 'u', event: 'after_close' });
   assert(sent93.some((e) => e.event === 'before_close') && !sent93.some((e) => e.event === 'after_close'),
-    '9.D.3: pre-close event delivered; post-close event dropped (not sent)');
-  assert(drops93.includes('closed'), "9.D.3: post-close track() fires onDrop('closed')");
+    'pre-close event delivered; post-close event dropped (not sent)');
+  assert(drops93.includes('closed'), "post-close track() fires onDrop('closed')");
 
-  // ---- 9.D.8: final 401 → sent ONCE, immediate drop (FX-047: counted as auth_refused) ----
+  // ---- final 401 → sent ONCE, immediate drop (counted as auth_refused) ----
   let calls401 = 0; const drops401: string[] = [];
   // Count only THIS test's event — an earlier bounded-close test (dl4) may still be running a
   // best-effort background flush against the shared global fetch; filtering keeps the count clean.
@@ -225,12 +225,12 @@ async function main() {
   const dl401 = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000, retryLimit: 3, closeTimeout: 2000, onDrop: (_e, r) => drops401.push(r) });
   await dl401.track({ userId: 'u', event: 'bad_key' });
   await dl401.flush();
-  assert(calls401 === 1, `9.D.8: final 401 sent exactly ONCE — no retry, no requeue (got ${calls401}; retry would be 4)`);
-  assert(drops401.length === 1 && drops401[0] === 'auth_refused', `9.D.8 / FX-047: 401 fires onDrop('auth_refused') (got ${JSON.stringify(drops401)})`);
+  assert(calls401 === 1, `final 401 sent exactly ONCE — no retry, no requeue (got ${calls401}; retry would be 4)`);
+  assert(drops401.length === 1 && drops401[0] === 'auth_refused', `401 fires onDrop('auth_refused') (got ${JSON.stringify(drops401)})`);
   await dl401.close();
-  assert(calls401 === 1, `9.D.8: 401 event not re-queued across close() either — still ${calls401} POST`);
+  assert(calls401 === 1, `401 event not re-queued across close() either — still ${calls401} POST`);
 
-  // ---- 9.D.8: 429 is TRANSIENT (retried like 5xx), NOT permanent ----
+  // ---- 429 is TRANSIENT (retried like 5xx), NOT permanent ----
   let calls429 = 0;
   (globalThis as any).fetch = async (_u: string, opts: any) => {
     if (JSON.parse(opts.body).event === 'rate_limited') calls429++; // ignore stray background-flush calls
@@ -239,7 +239,7 @@ async function main() {
   const dl429 = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000, retryLimit: 1, closeTimeout: 1000 });
   await dl429.track({ userId: 'u', event: 'rate_limited' });
   await dl429.flush();
-  assert(calls429 === 2, `9.D.8: 429 retried (retryLimit 1 → 2 attempts); permanent would stop at 1 (got ${calls429})`);
+  assert(calls429 === 2, `429 retried (retryLimit 1 → 2 attempts); permanent would stop at 1 (got ${calls429})`);
   await dl429.close();
 
   // ---- TR-25: await flush() drains events enqueued DURING an in-flight flush ----
@@ -262,13 +262,13 @@ async function main() {
     'TR-25: await flush() delivers BOTH e1 and an event enqueued during the in-flight flush');
   await dl25.close();
 
-  // ---- 9.D.7: queue overflow fires onDrop('queue_overflow') ----
+  // ---- queue overflow fires onDrop('queue_overflow') ----
   const dropsOv: string[] = [];
   (globalThis as any).fetch = () => new Promise(() => {}); // hang: first auto-flush never completes → queue refills past cap
   const dlOv = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000, maxQueueSize: 100, timeout: 1000, onDrop: (_e, r) => dropsOv.push(r) });
   for (let i = 0; i < 260; i++) void dlOv.track({ userId: 'u', event: 'e' + i });
   assert(dropsOv.filter((r) => r === 'queue_overflow').length > 0,
-    `9.D.7: enqueuing past maxQueueSize while a flush is stuck fires onDrop('queue_overflow') (got ${dropsOv.filter((r) => r === 'queue_overflow').length})`);
+    `enqueuing past maxQueueSize while a flush is stuck fires onDrop('queue_overflow') (got ${dropsOv.filter((r) => r === 'queue_overflow').length})`);
   // (dlOv left un-closed on purpose — its sends hang; process.exit at suite end reaps it.)
 
   // ---- B-4: over-long eventId is hash-collapsed — deterministic, ≤256, still dedups ----
@@ -288,7 +288,7 @@ async function main() {
   assert(wireA !== wireB, 'B-4: DIFFERENT long eventIds map to DIFFERENT wire ids (no collision)');
   await dlB4.close();
 
-  // ---- 9.D.6: trackPurchase validates a finite numeric value ----
+  // ---- trackPurchase validates a finite numeric value ----
   const sentTP: any[] = []; mockFetch(sentTP);
   const dropsTP: string[] = [];
   const dlTP = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000, onDrop: (_e, r) => dropsTP.push(r) });
@@ -299,7 +299,7 @@ async function main() {
   await dlTP.flush();
   const purch = sentTP.filter((e) => e.event === 'purchase');
   assert(purch.length === 1 && purch[0].properties.value === 49.99 && purch[0].properties.currency === 'USD' && purch[0].eventId === 'order_1',
-    '9.D.6: trackPurchase sends value+uppercased currency+eventId for a valid finite value');
+    'trackPurchase sends value+uppercased currency+eventId for a valid finite value');
   await dlTP.trackPurchase('u', { value: 10 }, { eventId: 'order_ext', externalIds: { stripe: 'cus_42' } });
   await dlTP.flush();
   const purchExt = sentTP.find((e) => e.eventId === 'order_ext');
@@ -307,10 +307,10 @@ async function main() {
     `C8: trackPurchase() sends opts.externalIds on the envelope like track() (got ${JSON.stringify(purchExt && purchExt.externalIds)})`);
   assert(!('externalIds' in purch[0]), 'C8: trackPurchase() without externalIds sends no externalIds key');
   assert(dropsTP.filter((r) => r === 'validation_error').length === 3,
-    `9.D.6: NaN/non-number/missing value each dropped (got ${dropsTP.filter((r) => r === 'validation_error').length})`);
+    `NaN/non-number/missing value each dropped (got ${dropsTP.filter((r) => r === 'validation_error').length})`);
   await dlTP.close();
 
-  // ---- DLR-8: close() waits for a send an auto-flush already took (queue empty, POST in flight) ----
+  // ---- close() waits for a send an auto-flush already took (queue empty, POST in flight) ----
   (globalThis as any).fetch = async () => {
     await new Promise((r) => setTimeout(r, 500));
     return { ok: false, status: 400, statusText: 'Bad Request', text: async () => 'nope' };
@@ -321,11 +321,11 @@ async function main() {
   const t8 = Date.now();
   await dl8.close();
   const el8 = Date.now() - t8;
-  assert(el8 >= 400, `DLR-8: close() waits for the in-flight send (resolved after ${el8}ms, send takes 500ms)`);
+  assert(el8 >= 400, `close() waits for the in-flight send (resolved after ${el8}ms, send takes 500ms)`);
   assert(drops8.length === 1 && drops8[0] === 'permanent_client_error',
-    `DLR-8: onDrop('permanent_client_error') fires BEFORE close() resolves (got ${JSON.stringify(drops8)})`);
+    `onDrop('permanent_client_error') fires BEFORE close() resolves (got ${JSON.stringify(drops8)})`);
 
-  // ---- DLR-8: flush() also waits for an in-flight auto-flush instead of returning on an empty queue ----
+  // ---- flush() also waits for an in-flight auto-flush instead of returning on an empty queue ----
   const sent8b: any[] = [];
   (globalThis as any).fetch = async (_url: string, opts: any) => {
     await new Promise((r) => setTimeout(r, 300));
@@ -336,10 +336,10 @@ async function main() {
   await dl8b.track({ userId: 'u', event: 'flushed_in_flight' });
   await dl8b.flush();
   assert(sent8b.some((e) => e.event === 'flushed_in_flight'),
-    'DLR-8: await flush() resolves only after the auto-flushed event has been delivered');
+    'await flush() resolves only after the auto-flushed event has been delivered');
   await dl8b.close();
 
-  // ---- DLR-8 review: a send that fails transiently AFTER close() gave up reaches onDrop ----
+  // ---- a send that fails transiently AFTER close() gave up reaches onDrop ----
   (globalThis as any).fetch = async () => {
     await new Promise((r) => setTimeout(r, 1500));
     return { ok: false, status: 503, statusText: 'down', text: async () => '' };
@@ -348,12 +348,12 @@ async function main() {
   const dl8c = new Datalyr({ apiKey: 'dk_test', flushAt: 1, flushInterval: 3_600_000, retryLimit: 0, closeTimeout: 1000, onDrop: (_e, r) => drops8c.push(r) });
   await dl8c.track({ userId: 'u', event: 'late_503' });
   await dl8c.close(); // budget (1s) expires while the 1.5s send is still running
-  assert(drops8c.length === 0, `DLR-8: nothing dropped yet when close() gives up mid-send (got ${JSON.stringify(drops8c)})`);
+  assert(drops8c.length === 0, `nothing dropped yet when close() gives up mid-send (got ${JSON.stringify(drops8c)})`);
   await new Promise((r) => setTimeout(r, 1000)); // let the late 503 land
   assert(drops8c.length === 1 && drops8c[0] === 'close_timeout',
-    `DLR-8: a late transient failure after close() fires onDrop('close_timeout') instead of stranding (got ${JSON.stringify(drops8c)})`);
+    `a late transient failure after close() fires onDrop('close_timeout') instead of stranding (got ${JSON.stringify(drops8c)})`);
 
-  // ---- W14: page(), group(), externalIds, context shape, SDK version ----
+  // ---- page(), group(), externalIds, context shape, SDK version ----
   {
     const sentW: any[] = [];
     const headersW: any[] = [];
@@ -374,7 +374,7 @@ async function main() {
     const pv = w('$pageview');
     assert(!!pv && pv.userId === 'u_page' && pv.anonymousId === 'anon_page' && pv.properties.name === 'Pricing' &&
       pv.properties.url === 'https://example.com/pricing' && pv.properties.plan === 'pro',
-      'W14: page() sends $pageview with userId, anonymousId, name, the given url and extra properties');
+      'page() sends $pageview with userId, anonymousId, name, the given url and extra properties');
     const pvNoUrl = sentW.find((e) => e.event === '$pageview' && e.userId === 'u_page2');
     assert(!!pvNoUrl && pvNoUrl.properties.name === 'Checkout' && !('url' in pvNoUrl.properties),
       `C7: page() without a url sends name only; name is NOT copied into properties.url (got ${JSON.stringify(pvNoUrl && pvNoUrl.properties)})`);
@@ -382,22 +382,22 @@ async function main() {
     const grp = w('$group');
     assert(!!grp && grp.userId === 'u_group' && grp.properties.groupId === 'org_1' &&
       grp.properties.name === 'Org One' && grp.properties.seats === 5,
-      'W14: group() sends $group with userId, groupId and the traits');
+      'group() sends $group with userId, groupId and the traits');
 
     assert(JSON.stringify(w('ext_on').externalIds) === JSON.stringify({ stripe: 'cus_123', crm: 'acct_9' }),
-      'W14: track() externalIds ride the envelope top-level, unchanged');
-    assert(!('externalIds' in w('ext_off')), 'W14: no externalIds key when none passed');
+      'track() externalIds ride the envelope top-level, unchanged');
+    assert(!('externalIds' in w('ext_off')), 'no externalIds key when none passed');
 
     const pkgVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
     assert(JSON.stringify(w('ext_off').context) === JSON.stringify({ library: '@datalyr/api', version: pkgVersion, source: 'api', schema_version: 1 }),
-      `W14: context is exactly { library, version, source: 'api', schema_version: 1 } (got ${JSON.stringify(w('ext_off').context)})`);
+      `context is exactly { library, version, source: 'api', schema_version: 1 } (got ${JSON.stringify(w('ext_off').context)})`);
     assert(w('ext_off').context.version === pkgVersion,
-      `W14: SDK_VERSION (${w('ext_off').context.version}) equals package.json version (${pkgVersion})`);
-    assert(headersW[0]['User-Agent'] === `@datalyr/api/${pkgVersion}`, 'W14: User-Agent carries the package.json version');
+      `SDK_VERSION (${w('ext_off').context.version}) equals package.json version (${pkgVersion})`);
+    assert(headersW[0]['User-Agent'] === `@datalyr/api/${pkgVersion}`, 'User-Agent carries the package.json version');
     await dlW.close();
   }
 
-  // ---- W14: a fetch that throws is transient (onError, re-queued, sent on the next flush) ----
+  // ---- a fetch that throws is transient (onError, re-queued, sent on the next flush) ----
   {
     let failNet = true;
     const sentN: any[] = [];
@@ -413,16 +413,16 @@ async function main() {
       onError: (_e, err) => errsN.push(err), onDrop: (_e, r) => dropsN.push(r) });
     await dlN.track({ userId: 'u', event: 'net_fail' });
     await dlN.flush();
-    assert(errsN.length === 1 && errsN[0].message === 'fetch failed', `W14: a throwing fetch reaches onError with its error (got ${errsN.map((e) => e.message)})`);
-    assert(dropsN.length === 0 && sentN.length === 0, 'W14: a throwing fetch does not drop the event');
+    assert(errsN.length === 1 && errsN[0].message === 'fetch failed', `a throwing fetch reaches onError with its error (got ${errsN.map((e) => e.message)})`);
+    assert(dropsN.length === 0 && sentN.length === 0, 'a throwing fetch does not drop the event');
     failNet = false;
-    await new Promise((r) => setTimeout(r, 1100)); // FX-047: a failed event waits out its backoff (first one at most 1 s)
+    await new Promise((r) => setTimeout(r, 1100)); // a failed event waits out its backoff (first one at most 1 s)
     await dlN.flush();
-    assert(sentN.length === 1, 'W14: the event is re-queued and sent once the network recovers');
+    assert(sentN.length === 1, 'the event is re-queued and sent once the network recovers');
     await dlN.close();
   }
 
-  // ---- W14: a fetch that never answers is aborted after `timeout` ms ----
+  // ---- a fetch that never answers is aborted after `timeout` ms ----
   {
     (globalThis as any).fetch = (_url: string, opts: any) => new Promise((_res, rej) => {
       opts.signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })));
@@ -434,13 +434,13 @@ async function main() {
     const tT = Date.now();
     await dlT.flush();
     const elT = Date.now() - tT;
-    assert(errsT.length === 1 && errsT[0].name === 'AbortError', `W14: a hung request is aborted and reaches onError (got ${errsT.map((e) => e.name)})`);
-    assert(elT >= 900 && elT < 3000, `W14: the abort fires at the configured timeout (~1000ms, took ${elT}ms)`);
+    assert(errsT.length === 1 && errsT[0].name === 'AbortError', `a hung request is aborted and reaches onError (got ${errsT.map((e) => e.name)})`);
+    assert(elT >= 900 && elT < 3000, `the abort fires at the configured timeout (~1000ms, took ${elT}ms)`);
     await dlT.close();
   }
 
-  // ---- W3: per-event warnings log once per instance (then only with debug); hooks still fire ----
-  // Send-side drops (here a final 400) are reported by FX-047's summary: ONE line per flush
+  // ---- per-event warnings log once per instance (then only with debug); hooks still fire ----
+  // Send-side drops (here a final 400) are reported by the summary: ONE line per flush
   // cycle, never one per event. Validation drops use warnOnce: one line per kind.
   {
     const warns: string[] = [];
@@ -455,9 +455,9 @@ async function main() {
       await dl3w.flush();
       const dropLines = warns.filter((w) => w.includes('dropped since the last report'));
       assert(drops3.filter((r) => r === 'permanent_client_error').length === 2,
-        `W3: both events still reach onDrop('permanent_client_error') (got ${drops3.filter((r) => r === 'permanent_client_error').length})`);
+        `both events still reach onDrop('permanent_client_error') (got ${drops3.filter((r) => r === 'permanent_client_error').length})`);
       assert(dropLines.length === 1 && dropLines[0].includes('permanent_client_error=2'),
-        `W3: two final-4xx drops in one flush log ONE summary line, not one per event (got ${JSON.stringify(dropLines)})`);
+        `two final-4xx drops in one flush log ONE summary line, not one per event (got ${JSON.stringify(dropLines)})`);
 
       warns.length = 0;
       await dl3w.identify('' as any); await dl3w.identify('' as any); await dl3w.identify('' as any);
@@ -465,16 +465,16 @@ async function main() {
       await dl3w.group('u', '' as any); await dl3w.group('u', '' as any);
       await dl3w.track({ event: '' } as any); await dl3w.track(null, '');
       await dl3w.trackPurchase('u', { value: NaN }); await dl3w.trackPurchase('u', { value: NaN });
-      assert(warns.length === 5, `W3: 11 invalid calls of 5 kinds log 5 warnings, one per kind (got ${warns.length})`);
+      assert(warns.length === 5, `11 invalid calls of 5 kinds log 5 warnings, one per kind (got ${warns.length})`);
       assert(drops3.filter((r) => r === 'validation_error').length === 11,
-        `W3: every invalid call still reaches onDrop('validation_error') (got ${drops3.filter((r) => r === 'validation_error').length})`);
+        `every invalid call still reaches onDrop('validation_error') (got ${drops3.filter((r) => r === 'validation_error').length})`);
       await dl3w.close();
 
       warns.length = 0;
       const dl3d = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000, debug: true });
       await dl3d.identify('' as any); await dl3d.identify('' as any);
       assert(warns.filter((w) => w.includes('identify() requires')).length === 2,
-        'W3: with debug: true every occurrence is still logged');
+        'with debug: true every occurrence is still logged');
       await dl3d.close();
     } finally {
       console.warn = origWarn;

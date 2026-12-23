@@ -416,7 +416,7 @@ export class Datalyr {
       userId: userId || undefined,
       anonymousId: anonymousId,  // Always include for identity resolution
       // Person contract : declared namespaces ride the envelope top-level;
-      // the ingest worker classifies + preserves them for identity joining.
+      // the server classifies and keeps them for identity joining.
       ...(providedExternalIds && typeof providedExternalIds === 'object'
         ? { externalIds: providedExternalIds } : {}),
       // honor a caller-supplied eventId VERBATIM — it is the ingest server's dedup
@@ -483,7 +483,7 @@ export class Datalyr {
   }
 
   /**
-   * NOTE: `$group` currently has NO server-side semantics — the ingest pipeline does not
+   * NOTE: `$group` currently has NO server-side semantics — the server does not
    * build account/group associations from it, so this records a plain event with the group
    * traits in properties and nothing more. Kept for API compatibility; don't rely on it for
    * B2B account rollups yet.
@@ -499,7 +499,7 @@ export class Datalyr {
   }
 
   /**
-   * purchase helper with a validated revenue amount. The ingest revenue pipeline
+   * purchase helper with a validated revenue amount. The server
    * reads `value ?? revenue ?? amount` (in that order) — `value` is the canonical field —
    * so this stamps `value` and (defensively) requires it to be a FINITE number. A NaN /
    * Infinity / non-number value would land as $0 or corrupt revenue rollups, so it is

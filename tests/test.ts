@@ -464,8 +464,8 @@ async function main() {
     assert(kept[0].anonymousId === 'anon_web' && !('userId' in kept[0]) && kept[1].userId === 'user_1' && !('anonymousId' in kept[1]),
       'VISITOR: a real id next to a placeholder is kept');
 
-    const aliases = await send(() => c.alias('guest', 'old_id'), () => c.alias('user_1', 'guest'));
-    assert(aliases.length === 1 && aliases[0].userId === 'user_1' && /^anon_/.test(aliases[0].properties.previousId),
+    const aliases = await send(() => c.alias('guest', 'old_id'), () => c.alias('user_1', 'guest'), () => c.alias('user_1', 'guest', 'anon_web'));
+    assert(aliases.length === 1 && aliases[0].userId === 'user_1' && aliases[0].properties.previousId === 'anon_web',
       'VISITOR: alias() never joins a placeholder to a person');
 
     const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)';

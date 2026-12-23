@@ -119,7 +119,7 @@ export interface PurchaseProperties {
 // Values that leak out of apps and templates in place of a real user id. Many people share
 // them, so none is sent as a user id or visitor id: DATALYR would file every such person
 // under one profile. The call is still sent, with a fresh anonymous id.
-// Same list as DATALYR's server (BLOCKED_VALUES), compared trimmed and in lower case.
+// The server ignores the same values. Compared trimmed and in lower case.
 const SHARED_USER_IDS = new Set([
   '', 'null', 'undefined', 'nan', 'none', 'nil', '(null)', '(nil)',
   'unknown', 'anonymous', 'n/a', 'na', 'false', 'true', '0', '-1',
@@ -142,7 +142,7 @@ function personalId(id: unknown): string | undefined {
 }
 
 // Addresses that are never a shopper's: this machine, private networks, carrier NAT,
-// link-local, multicast and reserved. Behind a proxy that is what a server sees.
+// link-local, multicast and 240.0.0.0/4. Behind a proxy that is what a server sees.
 const NOT_PUBLIC = new BlockList();
 for (const [net, bits] of [
   ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
@@ -541,6 +541,11 @@ export class Datalyr {
     if (!personalId(newUserId)) {
       this.warnOnce('alias_user_id', '[Datalyr] alias() requires a newUserId that names one person; call dropped.');
       this.notifyDrop([{ event: '$alias' } as TrackEvent], 'validation_error');
+      return;
+    }
+    if (isSharedId(previousId) && !personalId(anonymousId)) {
+      this.warnOnce('alias_previous_id', '[Datalyr] alias() got a placeholder such as "guest" as the previous id; call dropped.');
+      this.notifyDrop([{ event: '$alias', userId: newUserId } as TrackEvent], 'validation_error');
       return;
     }
     newUserId = personalId(newUserId)!;

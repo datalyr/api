@@ -431,6 +431,14 @@ async function main() {
     assert(numeric.length === 2 && numeric.every((e) => e.userId === '42' && !('anonymousId' in e)),
       'VISITOR: a numeric userId is sent as text');
 
+    // What JavaScript callers can pass by mistake: no throw, and never an event without any id.
+    const odd = await send(...[Object.create(null), { toString() { throw new Error('no text'); } }, Symbol('x'), () => 'x', {}]
+      .map((id) => () => c.track({ userId: id as any, event: 'x' })));
+    assert(odd.length === 5 && odd.every((e) => !('userId' in e) && /^anon_/.test(e.anonymousId)),
+      `VISITOR: an id that has no text form is left out, and the event is sent (got ${JSON.stringify(odd.map((e) => [e.userId, e.anonymousId]))})`);
+    const dbId = await send(() => c.track({ userId: { toString: () => '65f0c1', toJSON: () => '65f0c1' } as any, event: 'x' }));
+    assert(dbId[0].userId === '65f0c1' && !('anonymousId' in dbId[0]), 'VISITOR: a database id object is sent as its text');
+
     const wins = await send(
       () => c.track({ userId: 'user_1', anonymousId: 'anon_web', event: 'x' }),
       () => c.identify('user_1', {}, 'anon_web'),

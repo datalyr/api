@@ -129,9 +129,12 @@ const SHARED_USER_IDS = new Set([
   'anonymous_user', 'unknown_user', 'default_user', 'demo', '{{userid}}', '<user_id>',
 ]);
 
-/** True for a value on the list above. An absent value is not one. */
+/** True for a value on the list above, and for one that cannot be sent as an id at all: an
+ *  object that has no text form, a function or a symbol. An absent value is not one. */
 function isSharedId(id: unknown): boolean {
-  return id != null && SHARED_USER_IDS.has(String(id).trim().toLowerCase());
+  if (id == null) return false;
+  if (typeof id === 'function' || typeof id === 'symbol') return true;
+  try { return SHARED_USER_IDS.has(String(id).trim().toLowerCase()); } catch { return true; }
 }
 
 /** The id if it can stand for one person, else undefined. Database ids passed as numbers

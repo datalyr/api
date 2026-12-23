@@ -4,8 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [1.5.0]
 
-No existing call has to change. Read "Every call with only a `userId`" before you update:
-visitor counts can go down.
+No existing call has to change. Read "Every call with only a `userId`" and "Placeholder ids"
+before you update: visitor counts can go down.
 
 ### Fixed
 - **Every call with only a `userId` became a new visitor.** The SDK made up a new anonymous
@@ -13,11 +13,15 @@ visitor counts can go down.
   visitors. A call with a `userId` and no `anonymousId` now sends no anonymous id, and
   DATALYR uses the `userId` as the visitor. An `anonymousId` you pass is always used, as
   before. Events already stored do not change.
-- A `userId` that many people share (`"0"`, `"null"`, `"guest"`, `"undefined"` and similar)
-  is no longer sent as a user id. The event is still sent, with a new anonymous id per
-  call, so those people never share one visitor or one profile. The same values are ignored
-  as `anonymousId`, and `alias()` ignores them on either side.
+- **Placeholder ids are no longer sent as a `userId` or `anonymousId`.** Many people share
+  values such as `"0"`, `"null"`, `"undefined"`, `"guest"`, `"anonymous"`, `"test"`,
+  `"demo"`, `"admin"` and `"customer"`. The event is still sent, with a new anonymous id per
+  call and a warning in the log. `alias()` drops a call with one of them as either id. If a
+  real user of yours has such an id, send another one for them.
 - `alias(newUserId, previousId)` no longer adds a made-up anonymous id.
+- **One failing send held up every event behind it.** Events went out in groups of ten that
+  waited for their slowest member, so an event waiting for a retry stopped the rest. Each
+  event now starts as soon as a request is free.
 - **An event that cannot be written as JSON was retried for an hour.** A `BigInt` or a
   circular object in `properties` kept failing and held `close()` for its whole
   `closeTimeout`. It is now dropped at once with `onDrop(events, 'validation_error')`.
@@ -32,6 +36,8 @@ visitor counts can go down.
   DATALYR reads as money received. It also divided yen and other currencies without decimals
   by 100, recorded checkouts that were not paid yet, and could send a DATALYR visitor id as
   the `userId`. **If you copied this example, compare your handler with the new one.**
+- `examples/express.js` took the purchase amount from the browser's request. It no longer
+  does.
 - The Express and Stripe examples also close the client on `SIGTERM`, which hosting platforms
   and Docker send.
 
@@ -39,12 +45,16 @@ visitor counts can go down.
 - `ip` and `userAgent` on `track()` and in the options of `trackPurchase()`, and as a last
   argument `{ ip, userAgent }` on `identify()` and `page()`. Pass the shopper's own values
   from the request your server received. A value that is not one public IP
-  address is left out, including loopback and private addresses.
+  address is left out, including loopback, private and reserved addresses.
+- `maxConcurrentRequests`: how many requests may be open at once (default 10, as before; 1 to
+  100). Raise it, together with `maxQueueSize`, for a server that tracks more than about 100
+  events a second.
 - The `ClientInfo` type.
 
 ### Changed
 - `anonymousId` and `properties.anonymous_id` are absent from the event passed to `onError`
   and `onDrop` when you pass only a `userId`.
+- A numeric `userId` is sent as text.
 
 ## [1.4.0] - 2026-11-25
 

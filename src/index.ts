@@ -498,8 +498,7 @@ export class Datalyr {
       userId: userId || undefined,
       ...(anonymousId ? { anonymousId } : {}),
       ...(ip ? { ip } : {}),
-      // Person contract : declared namespaces ride the envelope top-level;
-      // the ingest worker classifies + preserves them for identity joining.
+      // Declared namespaces ride the envelope top-level; the server classifies them.
       ...(providedExternalIds && typeof providedExternalIds === 'object'
         ? { externalIds: providedExternalIds } : {}),
       // honor a caller-supplied eventId VERBATIM — it is the ingest server's dedup
@@ -532,7 +531,7 @@ export class Datalyr {
       return;
     }
     // Route through the options form so a caller-provided anonymousId is honored.
-    // Traits stay flat (not wrapped in $set) so the user-properties-updater extracts them.
+    // Traits stay flat (not wrapped in $set) so the server reads them.
     return this.track({ userId, anonymousId, event: '$identify', properties: { ...traits }, ip: client?.ip, userAgent: client?.userAgent });
   }
 

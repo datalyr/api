@@ -403,7 +403,7 @@ async function main() {
     const out: any[] = [];
     mockFetch(out);
     const c = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000 });
-    // The visitor the server stores: the anonymous id, else the user id (ingest handleServerTrack).
+    // The visitor the server stores: the anonymous id, else the user id.
     const visitor = (e: any) => e.anonymousId || e.userId;
     const send = async (...calls: Array<() => Promise<void>>) => {
       out.length = 0;

@@ -429,19 +429,21 @@ async function main() {
     const drops: Array<[string, string]> = [];
     const errs: string[] = [];
     const c = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000, closeTimeout: 2000,
-      onDrop: (e, r) => drops.push([e[0].event, r]), onError: (_e, err) => errs.push(err.message) });
+      onDrop: (e, r) => { drops.push([e[0].event, r]); lost.push(e[0]); }, onError: (_e, err) => errs.push(err.message) });
     const circular: any = {}; circular.self = circular;
+    const lost: any[] = [];
     const threw: string[] = [];
     const calls: Array<() => Promise<void>> = [
       () => c.track({ userId: 'u', event: 'bigint', properties: { id: BigInt(10) } }),
       () => c.track({ userId: 'u', event: 'circular', properties: circular }),
-      () => c.trackPurchase('u', { value: 1, currency: 840 as any }),
+      () => c.trackPurchase('u', { value: 99, currency: 840 as any }, { eventId: 'order_9' }),
       () => c.trackPurchase('u', { value: 1, currency: {} as any }),
     ];
     for (const call of calls) await call().catch((e) => threw.push(e.message));
     assert(threw.length === 0, `BAD INPUT: no call rejects (got ${JSON.stringify(threw)})`);
     assert(JSON.stringify(drops) === JSON.stringify([['bigint', 'validation_error'], ['circular', 'validation_error'], ['purchase', 'validation_error'], ['purchase', 'validation_error']]),
       `BAD INPUT: each is dropped at once as validation_error (got ${JSON.stringify(drops)})`);
+    assert(lost[2].eventId === 'order_9' && lost[2].properties.value === 99, 'BAD INPUT: onDrop gets the amount and event id of a dropped purchase');
     await c.track({ userId: 'u', event: 'good' });
     const t0 = Date.now();
     const r = await c.close();

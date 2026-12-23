@@ -534,16 +534,18 @@ export class Datalyr {
     }
   ): Promise<void> {
     const value = purchase?.value;
+    // What onDrop gets, so the caller can still recover the sale.
+    const dropped = (): TrackEvent => ({ event: 'purchase', userId: userId || undefined, anonymousId: opts?.anonymousId, eventId: opts?.eventId, properties: purchase });
     if (typeof value !== 'number' || !Number.isFinite(value)) {
       this.warnOnce('purchase_value', '[Datalyr] trackPurchase() requires a finite numeric `value` (revenue amount); event dropped.');
-      this.notifyDrop([{ event: 'purchase', userId: userId || undefined } as TrackEvent], 'validation_error');
+      this.notifyDrop([dropped()], 'validation_error');
       return;
     }
     // A currency that is not text (840, an object) used to throw here, out of a call that is
     // often not awaited: an unhandled rejection, which ends the process.
     if (purchase.currency && typeof purchase.currency !== 'string') {
       this.warnOnce('purchase_currency', '[Datalyr] trackPurchase() requires `currency` to be text, such as "USD"; event dropped.');
-      this.notifyDrop([{ event: 'purchase', userId: userId || undefined } as TrackEvent], 'validation_error');
+      this.notifyDrop([dropped()], 'validation_error');
       return;
     }
     return this.track({

@@ -425,7 +425,51 @@ async function main() {
     await dlN.close();
   }
 
-  // ---- a fetch that never answers is aborted after `timeout` ms ----
+  // ---- Bad input: dropped at once with a reason, never thrown, never retried ----
+  {
+    const out: any[] = [];
+    mockFetch(out);
+    const drops: Array<[string, string]> = [];
+    const errs: string[] = [];
+    const c = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000, closeTimeout: 2000,
+      onDrop: (e, r) => { drops.push([e[0].event, r]); lost.push(e[0]); }, onError: (_e, err) => errs.push(err.message) });
+    const circular: any = {}; circular.self = circular;
+    const lost: any[] = [];
+    const threw: string[] = [];
+    const calls: Array<() => Promise<void>> = [
+      () => c.track({ userId: 'u', event: 'bigint', properties: { id: BigInt(10) } }),
+      () => c.track({ userId: 'u', event: 'circular', properties: circular }),
+      () => c.trackPurchase('u', { value: 99, currency: 840 as any }, { eventId: 'order_9' }),
+      () => c.trackPurchase('u', { value: 1, currency: {} as any }),
+    ];
+    for (const call of calls) await call().catch((e) => threw.push(e.message));
+    assert(threw.length === 0, `BAD INPUT: no call rejects (got ${JSON.stringify(threw)})`);
+    assert(JSON.stringify(drops) === JSON.stringify([['bigint', 'validation_error'], ['circular', 'validation_error'], ['purchase', 'validation_error'], ['purchase', 'validation_error']]),
+      `BAD INPUT: each is dropped at once as validation_error (got ${JSON.stringify(drops)})`);
+    assert(lost[2].eventId === 'order_9' && lost[2].properties.value === 99, 'BAD INPUT: onDrop gets the amount and event id of a dropped purchase');
+    await c.track({ userId: 'u', event: 'good' });
+    const t0 = Date.now();
+    const r = await c.close();
+    assert(r.unsent === 0 && Date.now() - t0 < 1000 && errs.length === 0 && out.length === 1 && out[0].event === 'good',
+      `BAD INPUT: nothing is retried and close() is not held up (${Date.now() - t0} ms, ${JSON.stringify(r)}, errors ${JSON.stringify(errs)})`);
+  }
+
+  // ---- The event holds what was passed, even if the caller changes the object before the send ----
+  {
+    const out: any[] = [];
+    mockFetch(out);
+    const c = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000 });
+    const cart = { items: ['a'] };
+    await c.track({ userId: 'u', anonymousId: 'anon_web', event: 'cart', properties: cart });
+    cart.items.push('b');
+    await c.trackPurchase('u', { value: 5, currency: 'eur' });
+    await c.close();
+    assert(JSON.stringify(out[0].properties.items) === '["a"]', `SNAPSHOT: a later change to the object is not sent (got ${JSON.stringify(out[0].properties.items)})`);
+    assert(out[0].properties.anonymous_id === 'anon_web' && out[0].anonymousId === 'anon_web', 'SNAPSHOT: properties.anonymous_id still matches anonymousId');
+    assert(out[1].properties.currency === 'EUR', 'SNAPSHOT: a text currency is still sent in capitals');
+  }
+
+  // ---- W14: a fetch that never answers is aborted after `timeout` ms ----
   {
     (globalThis as any).fetch = (_url: string, opts: any) => new Promise((_res, rej) => {
       opts.signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })));

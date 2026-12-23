@@ -207,6 +207,7 @@ export class Datalyr {
   private warnedAuthFailure = false;     // one-time loud error for 401/403
   private warnedKinds = new Set<string>(); // warnings already logged once on this instance (see warnOnce)
   private retryState = new WeakMap<TrackEvent, RetryState>(); // per-event retry clock; WeakMap → no payload pollution
+  private bodyOf = new WeakMap<TrackEvent, string>(); // the JSON to send, written once when the event is tracked
   private inFlight = 0;                  // events taken from the queue by a pass and not settled yet
   private nextSeq = 0;                   // arrival order, so the cap always evicts the oldest
   private seqOf = new WeakMap<TrackEvent, number>();
@@ -433,6 +434,18 @@ export class Datalyr {
       timestamp: this.resolveTimestamp(providedTimestamp)
     };
 
+    // Write the JSON now, not at send time. A value JSON cannot hold (a BigInt, a circular
+    // object) can never be sent: retrying it for maxRetryDuration kept
+    // it in the queue and held close() for its whole budget. It also means the event holds
+    // what the caller passed, even if they change the object afterwards.
+    try {
+      this.bodyOf.set(trackEvent, JSON.stringify(trackEvent));
+    } catch (error: any) {
+      this.warnOnce('track_not_json', `[Datalyr] track() got a value that cannot be sent as JSON; event dropped: ${error?.message}`);
+      this.notifyDrop([trackEvent], 'validation_error');
+      return;
+    }
+
     this.enqueue(trackEvent);
   }
 
@@ -515,9 +528,18 @@ export class Datalyr {
     }
   ): Promise<void> {
     const value = purchase?.value;
+    // What onDrop gets, so the caller can still recover the sale.
+    const dropped = (): TrackEvent => ({ event: 'purchase', userId: userId || undefined, anonymousId: opts?.anonymousId, eventId: opts?.eventId, properties: purchase });
     if (typeof value !== 'number' || !Number.isFinite(value)) {
       this.warnOnce('purchase_value', '[Datalyr] trackPurchase() requires a finite numeric `value` (revenue amount); event dropped.');
-      this.notifyDrop([{ event: 'purchase', userId: userId || undefined } as TrackEvent], 'validation_error');
+      this.notifyDrop([dropped()], 'validation_error');
+      return;
+    }
+    // A currency that is not text (840, an object) used to throw here, out of a call that is
+    // often not awaited: an unhandled rejection, which ends the process.
+    if (purchase.currency && typeof purchase.currency !== 'string') {
+      this.warnOnce('purchase_currency', '[Datalyr] trackPurchase() requires `currency` to be text, such as "USD"; event dropped.');
+      this.notifyDrop([dropped()], 'validation_error');
       return;
     }
     return this.track({
@@ -837,7 +859,7 @@ export class Datalyr {
           'Content-Type': 'application/json',
           'User-Agent': `@datalyr/api/${SDK_VERSION}`
         },
-        body: JSON.stringify(event),
+        body: this.bodyOf.get(event) ?? JSON.stringify(event),
         signal: controller.signal
       });
 

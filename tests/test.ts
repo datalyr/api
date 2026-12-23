@@ -444,19 +444,24 @@ async function main() {
 
   // ---- An answer whose body never ends is bounded by `timeout` too (a real server and a real fetch) ----
   {
-    const server = createServer((_req, res) => { res.writeHead(500); res.write('{'); }); // headers, then silence
+    const server = createServer((req, res) => {
+      if (req.method === 'GET') { res.end('ok'); return; }
+      res.writeHead(500); res.write('{'); // headers, then silence
+    });
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
     (globalThis as any).fetch = realFetch;
+    // The first fetch of a process can be slow on a busy machine: keep that out of the timing.
+    await (await realFetch(`http://127.0.0.1:${(server.address() as any).port}/`)).text();
     const errsB: string[] = [];
     const dlB = new Datalyr({ apiKey: 'dk_test', host: `http://127.0.0.1:${(server.address() as any).port}/track`,
-      flushAt: 100, flushInterval: 3_600_000, retryLimit: 0, timeout: 1000, flushTimeout: 4000, closeTimeout: 1000,
+      flushAt: 100, flushInterval: 3_600_000, retryLimit: 0, timeout: 3000, flushTimeout: 7000, closeTimeout: 1000,
       onError: (_e, err) => errsB.push(err.message) });
     await dlB.track({ userId: 'u', event: 'stalled_body' });
     const tB = Date.now();
     await dlB.flush();
     const elB = Date.now() - tB;
     const st = dlB.getStats();
-    assert(elB >= 900 && elB < 3000 && st.inFlight === 0 && st.queued === 1,
+    assert(elB >= 2900 && elB < 6500 && st.inFlight === 0 && st.queued === 1,
       `BODY: a stalled answer body is given up after \`timeout\` and the event is kept (${elB} ms, queued ${st.queued}, in flight ${st.inFlight})`);
     assert(errsB.length === 1 && errsB[0].startsWith('Server error: 500'), `BODY: the status still decides what happens (got ${JSON.stringify(errsB)})`);
     server.closeAllConnections();

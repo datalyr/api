@@ -793,7 +793,7 @@ export class Datalyr {
   // waiting for its retry must not hold up the ones tracked after it. Each drain takes its
   // events out of the queue at once, so no event is in two.
   private startDrain(): void {
-    if (!this.hasReady()) return;
+    if (this.closeFinished || !this.hasReady()) return;
     const drain: Promise<void> = this._drain().finally(() => { this.drains.delete(drain); });
     this.drains.add(drain);
   }
@@ -1190,18 +1190,20 @@ export class Datalyr {
       }
     }
 
-    // Back to the queue with everything that has no open request, to hand it to onDrop below.
-    this.giveBack();
+    // From here on nothing new is sent, not even when a hook calls flush(). Everything that has
+    // no open request goes to onDrop, now.
     this.closeFinished = true;
+    const unsent = this.pendingCount();
+    const inFlight = this.inFlight();
+    this.giveBack();
 
     // Stop pinning this client (+ its queue) from the shared beforeExit
     // listener; the listener itself goes when the last live client closes.
     this.unregisterExitHook();
 
     this.reportDrops();
-    const unsent = this.pendingCount();
     if (unsent > 0) {
-      console.warn(`[Datalyr] close(): ${unsent} event(s) undelivered after ~${Date.now() - start}ms (budget ${this.closeTimeout}ms): ${this.queue.length} queued, ${this.inFlight()} still in flight.`);
+      console.warn(`[Datalyr] close(): ${unsent} event(s) undelivered after ~${Date.now() - start}ms (budget ${this.closeTimeout}ms): ${unsent - inFlight} queued, ${inFlight} in flight.`);
     }
     if (this.queue.length > 0) {
       const undelivered = [...this.queue];

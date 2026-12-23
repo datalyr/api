@@ -713,7 +713,8 @@ export class Datalyr {
 
   // Returns the number of events settled this pass (sent, or refused for good by the
   // server), so _drain can tell real progress from a fully-failing endpoint. A refused event
-  // counts: the server is up, and the events queued behind it still have to go.
+  // counts: the server is up, and the events queued behind it still have to go. A refused
+  // KEY (401/403) does not: the same answer awaits every event behind it.
   private async _flush(): Promise<number> {
     // Take the events that are ready; leave those waiting out a backoff in the queue.
     const now = Date.now();
@@ -743,7 +744,7 @@ export class Datalyr {
             // Settled: no longer in flight before the keep/drop decision (the cap counts it again if kept).
             this.inFlight--;
             failed++;
-            if (err?.permanent) refused++;
+            if (err?.permanent && !err.auth) refused++;
             this.handleFailure(event, err);
           })
       );

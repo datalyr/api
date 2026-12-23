@@ -210,6 +210,18 @@ async function main() {
     await dl.close();
   }
 
+  // ---- A refused key is not progress: events queued behind it wait instead of being refused too ----
+  {
+    let calls = 0;
+    (globalThis as any).fetch = async () => { calls++; await new Promise((r) => setTimeout(r, 50)); return answer(401); };
+    const dl = new Datalyr({ ...base, flushAt: 1, closeTimeout: 1000 });
+    await dl.track({ userId: 'u', event: 'first' });
+    await dl.track({ userId: 'u', event: 'behind' });
+    const r = await dl.flush();
+    assert(calls === 1 && r.unsent === 1, `refused key: the event behind it is kept (attempts ${calls}, ${JSON.stringify(r)})`);
+    await dl.close();
+  }
+
   // ---- A long outage with a steady sender never holds more than maxQueueSize; every eviction counted ----
   {
     let peak = 0, calls = 0;

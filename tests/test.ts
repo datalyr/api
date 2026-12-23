@@ -20,16 +20,16 @@ function mockFetch(into: any[]) {
 }
 
 async function main() {
-  // ---- W12a: ONE shared beforeExit listener, not one per instance; removed on close() ----
+  // ---- ONE shared beforeExit listener, not one per instance; removed on close() ----
   // Runs first, before any other test creates a client, so the counts start clean.
   {
     const before = process.listenerCount('beforeExit');
     const clients = Array.from({ length: 20 }, () => new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000 }));
     const during = process.listenerCount('beforeExit');
-    assert(during - before <= 1, `W12a: 20 clients add at most ONE beforeExit listener (added ${during - before})`);
+    assert(during - before <= 1, `20 clients add at most ONE beforeExit listener (added ${during - before})`);
     for (const c of clients) await c.close();
     assert(process.listenerCount('beforeExit') === before,
-      `W12a: the listener is removed once the last client closes (have ${process.listenerCount('beforeExit')}, started with ${before})`);
+      `the listener is removed once the last client closes (have ${process.listenerCount('beforeExit')}, started with ${before})`);
 
     // the shared listener still flushes every live client's queue on beforeExit
     const sentX: any[] = [];
@@ -41,13 +41,13 @@ async function main() {
     process.emit('beforeExit', 0);
     await new Promise((r) => setTimeout(r, 50));
     assert(sentX.some((e) => e.event === 'exit_1') && sentX.some((e) => e.event === 'exit_2'),
-      'W12a: beforeExit flushes the queue of every live client');
+      'beforeExit flushes the queue of every live client');
     assert(process.listenerCount('beforeExit') === before,
-      'W12a: after the exit flush the shared listener is gone (each client flushes once, like process.once)');
+      'after the exit flush the shared listener is gone (each client flushes once, like process.once)');
     await x1.close(); await x2.close();
   }
 
-  // ---- W12b: the key-prefix warning accepts sk_ (server key) as well as dk_ ----
+  // ---- the key-prefix warning accepts sk_ (server key) as well as dk_ ----
   {
     const warns: string[] = [];
     const origWarn = console.warn;
@@ -55,16 +55,16 @@ async function main() {
     try {
       const k1 = new Datalyr({ apiKey: 'sk_test', flushAt: 100, flushInterval: 3_600_000 });
       const k2 = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000 });
-      assert(!warns.some((w) => w.includes('should start with')), 'W12b: sk_ and dk_ keys do not trigger the key-prefix warning');
+      assert(!warns.some((w) => w.includes('should start with')), 'sk_ and dk_ keys do not trigger the key-prefix warning');
       const k3 = new Datalyr({ apiKey: 'xx_test', flushAt: 100, flushInterval: 3_600_000 });
-      assert(warns.some((w) => w.includes('should start with')), 'W12b: any other prefix still warns');
+      assert(warns.some((w) => w.includes('should start with')), 'any other prefix still warns');
       await k1.close(); await k2.close(); await k3.close();
     } finally {
       console.warn = origWarn;
     }
   }
 
-  // ---- NODE-6: distinct users get DISTINCT anonymous ids (no shared/merged identity) ----
+  // ---- distinct users get DISTINCT anonymous ids (no shared/merged identity) ----
   const sent: any[] = [];
   mockFetch(sent);
   const dl = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000 });
@@ -81,27 +81,27 @@ async function main() {
   assert(sent.length === 6, 'all 6 events sent on flush()');
   assert(!('anonymousId' in byEvent('a')) && !('anonymousId' in byEvent('b')) &&
     byEvent('a').userId === 'userA' && byEvent('b').userId === 'userB',
-    'NODE-6: two identified users share no id: each event carries only its own userId');
+    'two identified users share no id: each event carries only its own userId');
   assert(byEvent('c').anonymousId === 'anon_provided_xyz',
-    'NODE-6: a caller-provided anonymousId is honored on track()');
+    'a caller-provided anonymousId is honored on track()');
   assert(byEvent('anon_only_1').anonymousId !== byEvent('anon_only_2').anonymousId,
-    'NODE-6: two id-less anonymous calls get DISTINCT fresh anonymousIds (no cross-link)');
+    'two id-less anonymous calls get DISTINCT fresh anonymousIds (no cross-link)');
   assert(byEvent('$identify').anonymousId === 'anon_for_x',
-    'NODE-6: identify() honors a caller-provided anonymousId');
+    'identify() honors a caller-provided anonymousId');
   assert(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(byEvent('a').eventId),
-    'NODE-13: eventId is a crypto.randomUUID (not the weak Math.random fallback)');
+    'eventId is a crypto.randomUUID (not the weak Math.random fallback)');
   await dl.close();
 
-  // ---- NODE-1/2/3: close() actually DRAINS the queue ----
+  // ---- close() actually DRAINS the queue ----
   const sent2: any[] = [];
   mockFetch(sent2);
   const dl2 = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000 });
   for (let i = 0; i < 5; i++) await dl2.track({ userId: 'u' + i, event: 'evt' + i });
   assert(sent2.length === 0, 'events sit queued (flushAt not reached), nothing sent yet');
   await dl2.close();
-  assert(sent2.length === 5, 'NODE-1/2: close() drained all 5 queued events');
+  assert(sent2.length === 5, 'close() drained all 5 queued events');
 
-  // ---- NODE-1/4: close() drains even when the FIRST attempts fail (re-queue + retry) ----
+  // ---- close() drains even when the FIRST attempts fail (re-queue + retry) ----
   let calls = 0;
   const sent3: any[] = [];
   (globalThis as any).fetch = async (_url: string, opts: any) => {
@@ -114,9 +114,9 @@ async function main() {
   await dl3.track({ userId: 'u', event: 'survives' });
   await dl3.close();
   assert(sent3.some((e) => e.event === 'survives'),
-    'NODE-1/4: close() keeps draining until the event lands despite early 503s');
+    'close() keeps draining until the event lands despite early 503s');
 
-  // ---- review H1: close() is bounded by closeTimeout even with a slow + failing endpoint ----
+  // ---- close() is bounded by closeTimeout even with a slow + failing endpoint ----
   (globalThis as any).fetch = async () => {
     await new Promise((r) => setTimeout(r, 300));
     return { ok: false, status: 503, statusText: 'down', text: async () => '' };
@@ -127,7 +127,7 @@ async function main() {
   await dl4.close();
   const elapsed = Date.now() - t0;
   assert(elapsed < 2500,
-    `review H1: close() bounded by closeTimeout (~1s) despite slow+failing endpoint — took ${elapsed}ms (was 5–12s+ before)`);
+    `close() bounded by closeTimeout (~1s) despite slow+failing endpoint — took ${elapsed}ms`);
 
   // ---- alias() emits the camelCase keys the ingest $alias link builder actually reads ----
   const sentA: any[] = [];
@@ -246,7 +246,7 @@ async function main() {
   assert(calls429 === 2, `429 retried (retryLimit 1 → 2 attempts); permanent would stop at 1 (got ${calls429})`);
   await dl429.close();
 
-  // ---- TR-25: await flush() drains events enqueued DURING an in-flight flush ----
+  // ---- await flush() drains events enqueued DURING an in-flight flush ----
   const sent25: any[] = [];
   let n25 = 0, releaseFirst: () => void = () => {};
   const firstGate = new Promise<void>((res) => { releaseFirst = res; });
@@ -263,7 +263,7 @@ async function main() {
   releaseFirst();                                 // let e1 land; drain must then pick up e2
   await flush25;
   assert(sent25.some((e) => e.event === 'e1') && sent25.some((e) => e.event === 'e2'),
-    'TR-25: await flush() delivers BOTH e1 and an event enqueued during the in-flight flush');
+    'await flush() delivers BOTH e1 and an event enqueued during the in-flight flush');
   await dl25.close();
 
   // ---- queue overflow fires onDrop('queue_overflow') ----
@@ -275,7 +275,7 @@ async function main() {
     `enqueuing past maxQueueSize while a flush is stuck fires onDrop('queue_overflow') (got ${dropsOv.filter((r) => r === 'queue_overflow').length})`);
   // (dlOv left un-closed on purpose — its sends hang; process.exit at suite end reaps it.)
 
-  // ---- B-4: over-long eventId is hash-collapsed — deterministic, ≤256, still dedups ----
+  // ---- over-long eventId is hash-collapsed — deterministic, ≤256, still dedups ----
   const sentB4: any[] = []; mockFetch(sentB4);
   const dlB4 = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000 });
   const longId = 'x'.repeat(5000);
@@ -287,9 +287,9 @@ async function main() {
   const wireA = sentB4.find((e) => e.event === 'long_a').eventId;
   const wireA2 = sentB4.find((e) => e.event === 'long_a_again').eventId;
   const wireB = sentB4.find((e) => e.event === 'long_b').eventId;
-  assert(wireA.length <= 256, `B-4: over-long eventId clamped to ≤256 chars (got ${wireA.length})`);
-  assert(wireA === wireA2, 'B-4: the SAME long eventId maps to the SAME wire id (redeliveries still dedup)');
-  assert(wireA !== wireB, 'B-4: DIFFERENT long eventIds map to DIFFERENT wire ids (no collision)');
+  assert(wireA.length <= 256, `over-long eventId clamped to ≤256 chars (got ${wireA.length})`);
+  assert(wireA === wireA2, 'the SAME long eventId maps to the SAME wire id (redeliveries still dedup)');
+  assert(wireA !== wireB, 'DIFFERENT long eventIds map to DIFFERENT wire ids (no collision)');
   await dlB4.close();
 
   // ---- trackPurchase validates a finite numeric value ----
@@ -308,8 +308,8 @@ async function main() {
   await dlTP.flush();
   const purchExt = sentTP.find((e) => e.eventId === 'order_ext');
   assert(!!purchExt && JSON.stringify(purchExt.externalIds) === JSON.stringify({ stripe: 'cus_42' }),
-    `C8: trackPurchase() sends opts.externalIds on the envelope like track() (got ${JSON.stringify(purchExt && purchExt.externalIds)})`);
-  assert(!('externalIds' in purch[0]), 'C8: trackPurchase() without externalIds sends no externalIds key');
+    `trackPurchase() sends opts.externalIds on the envelope like track() (got ${JSON.stringify(purchExt && purchExt.externalIds)})`);
+  assert(!('externalIds' in purch[0]), 'trackPurchase() without externalIds sends no externalIds key');
   assert(dropsTP.filter((r) => r === 'validation_error').length === 3,
     `NaN/non-number/missing value each dropped (got ${dropsTP.filter((r) => r === 'validation_error').length})`);
   await dlTP.close();
@@ -381,7 +381,7 @@ async function main() {
       'page() sends $pageview with userId, anonymousId, name, the given url and extra properties');
     const pvNoUrl = sentW.find((e) => e.event === '$pageview' && e.userId === 'u_page2');
     assert(!!pvNoUrl && pvNoUrl.properties.name === 'Checkout' && !('url' in pvNoUrl.properties),
-      `C7: page() without a url sends name only; name is NOT copied into properties.url (got ${JSON.stringify(pvNoUrl && pvNoUrl.properties)})`);
+      `page() without a url sends name only; name is NOT copied into properties.url (got ${JSON.stringify(pvNoUrl && pvNoUrl.properties)})`);
 
     const grp = w('$group');
     assert(!!grp && grp.userId === 'u_group' && grp.properties.groupId === 'org_1' &&

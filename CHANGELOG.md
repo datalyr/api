@@ -287,7 +287,7 @@ instead of `void` (see Changed).
 
 ## [1.0.1] to [1.0.4] - 2025-08-18 and 2025-08-19
 
-Published to npm; no source history was kept for these versions.
+Small changes after the first release. The source is in the history of the tag `v1.1.0`.
 
 ## [1.0.0] - 2025-08-18
 

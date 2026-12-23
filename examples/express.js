@@ -13,7 +13,7 @@ const datalyr = new Datalyr({
 
 // Replace this with a lookup in your own database.
 async function findOrder(orderId) {
-  return { userId: 'user_123', amount: 49.99, products: ['Product A'] };
+  return { userId: 'user_123', paid: true, amount: 49.99, products: ['Product A'] };
 }
 
 // Middleware to track API requests
@@ -57,13 +57,17 @@ app.post('/api/signup', async (req, res) => {
 // Example route: Purchase
 app.post('/api/purchase', async (req, res) => {
   // Take the amount from your own order, never from the request: anyone can send a request.
-  const { userId, amount, products } = await findOrder(req.body.orderId);
+  const { orderId } = req.body;
+  const { userId, paid, amount, products } = await findOrder(orderId);
+  if (!paid) return res.status(409).json({ error: 'This order is not paid.' });
 
   // Record the purchase with its value
   await datalyr.trackPurchase(userId, {
     value: amount,
     currency: 'USD',
     products
+  }, {
+    eventId: `order_${orderId}` // the same order sent twice counts once
   });
 
   res.json({ success: true });
@@ -77,7 +81,7 @@ const server = app.listen(PORT, () => {
 // Graceful shutdown. Hosting platforms and Docker send SIGTERM; Ctrl+C sends SIGINT.
 async function shutdown() {
   console.log('Shutting down gracefully...');
-  server.close();
+  await new Promise((resolve) => server.close(resolve)); // let open requests finish
   await datalyr.close();
   process.exit(0);
 }

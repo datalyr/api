@@ -2,10 +2,12 @@
 //
 // If you connect Stripe in DATALYR, you do not need this file: the connection records
 // payments, renewals and refunds itself, and sending them from here too can count them twice.
+// This file records first payments only, not renewals or refunds.
 //
 // MONEY: DATALYR reads `value`, `revenue` or `amount` in the properties of any event from
-// your server as money received. Use those names only for a payment that went through. A
-// failed payment or a plan price goes under another name (`amount_due`, `plan_price`).
+// your server as money received. Use those names only for a payment that went through, or on
+// a `refund` event, where the value is subtracted. A failed payment or a plan price goes
+// under another name (`amount_due`, `plan_price`).
 //
 // IDEMPOTENT REDELIVERY: Stripe delivers webhooks at-least-once — the same event can
 // arrive multiple times (retries, replays from the dashboard). Always pass the Stripe
@@ -14,7 +16,8 @@
 // Also pass `timestamp: event.created` (epoch seconds) so delayed replays land on the
 // day the event actually happened, not the day the retry arrived.
 //
-// IDENTITY: `userId` is YOUR app's user id (the one your client-side identify() uses).
+// IDENTITY: `userId` is YOUR app's user id (the one your client-side identify() uses). Put it
+// in `metadata.userId` when you create the Stripe checkout session or subscription.
 // Never put the Stripe customer id there. DATALYR links Stripe customers to users through
 // its own Stripe connection; a `stripe` id sent from this SDK is stored on the event but
 // does not link anyone. Keep it in properties if you want to see it on the event.
@@ -66,17 +69,17 @@ app.post('/webhooks/stripe',
         const session = event.data.object;
         if (session.payment_status !== 'paid' || !session.amount_total) break; // nothing was paid
 
-        // The DATALYR Web SDK puts its visitor id (`anon_...`) in client_reference_id on
-        // Stripe payment links. That id is an anonymousId, never a userId.
+        // client_reference_id can hold a DATALYR visitor id (`anon_...`): that is an
+        // anonymousId, never a userId.
         const reference = session.client_reference_id;
-        const isVisitor = reference?.startsWith('anon_');
+        const visitorId = reference?.startsWith('anon_') ? reference : undefined;
 
         // trackPurchase() stamps the canonical `value` field (the server reads the amount as
         // value ?? revenue ?? amount) and validates it's a finite number, so a bad amount is
         // dropped rather than counted as $0. eventId makes redeliveries idempotent (no
         // double-counted revenue); timestamp backdates delayed replays.
         await datalyr.trackPurchase(
-          session.metadata?.userId || (isVisitor ? null : reference) || null,
+          session.metadata?.userId || null,
           {
             value: fromStripeAmount(session.amount_total, session.currency),
             currency: session.currency,
@@ -86,7 +89,7 @@ app.post('/webhooks/stripe',
             customerEmail: session.customer_details?.email
           },
           {
-            anonymousId: isVisitor ? reference : undefined,
+            anonymousId: visitorId,
             eventId: event.id,
             timestamp: event.created
           }
@@ -118,7 +121,7 @@ app.post('/webhooks/stripe',
           await datalyr.identify(
             subscription.metadata.userId,
             {
-              subscriptionStatus: 'active',
+              subscriptionStatus: subscription.status,
               subscriptionPlan: price.nickname,
               stripeCustomerId: subscription.customer
             }
@@ -161,7 +164,8 @@ app.post('/webhooks/stripe',
 
         // Track failed payment
         await datalyr.track({
-          userId: invoice.metadata?.userId,
+          // Stripe copies the subscription's metadata here; older API versions had it one level up.
+          userId: (invoice.parent?.subscription_details ?? invoice.subscription_details)?.metadata?.userId,
           event: 'payment_failed',
           eventId: event.id,
           timestamp: event.created,
@@ -192,7 +196,7 @@ const server = app.listen(PORT, () => {
 // Graceful shutdown. Hosting platforms and Docker send SIGTERM; Ctrl+C sends SIGINT.
 async function shutdown() {
   console.log('Shutting down...');
-  server.close();
+  await new Promise((resolve) => server.close(resolve)); // let open requests finish
   await datalyr.close();
   process.exit(0);
 }

@@ -29,7 +29,7 @@ require('../examples/stripe-webhook.js');
 const money = (e) => e.properties.value ?? e.properties.revenue ?? e.properties.amount;
 
 async function main() {
-  const checkout = { id: 'cs_1', client_reference_id: 'user_1', payment_status: 'paid', amount_total: 1099, currency: 'usd', payment_intent: 'pi_1' };
+  const checkout = { id: 'cs_1', metadata: { userId: 'user_1' }, payment_status: 'paid', amount_total: 1099, currency: 'usd', payment_intent: 'pi_1' };
   const price = { nickname: 'Pro', unit_amount: 4900, currency: 'usd', recurring: { interval: 'month' } };
   // The example has one client and beforeExit sends a client's queue once, so every case is
   // tracked first and the queue is sent at the end.
@@ -38,8 +38,8 @@ async function main() {
     jpy: ['checkout.session.completed', { ...checkout, amount_total: 500, currency: 'jpy' }],
     unpaid: ['checkout.session.completed', { ...checkout, payment_status: 'unpaid' }],
     later: ['checkout.session.async_payment_succeeded', { ...checkout, amount_total: 2000 }],
-    visitor: ['checkout.session.completed', { ...checkout, amount_total: 300, client_reference_id: 'anon_web' }],
-    failed: ['invoice.payment_failed', { id: 'in_1', amount_due: 4900, currency: 'usd', attempt_count: 1 }],
+    visitor: ['checkout.session.completed', { ...checkout, amount_total: 300, metadata: {}, client_reference_id: 'anon_web' }],
+    failed: ['invoice.payment_failed', { id: 'in_1', amount_due: 4900, currency: 'usd', attempt_count: 1, parent: { subscription_details: { metadata: { userId: 'user_1' } } } }],
     started: ['customer.subscription.created', { id: 'sub_1', status: 'active', items: { data: [{ price }] } }],
   };
   for (const [name, [type, object]] of Object.entries(cases)) {
@@ -55,6 +55,7 @@ async function main() {
   assert(!!by('later') && money(by('later')) === 20, 'STRIPE: the purchase is sent when the late payment arrives');
   assert(by('visitor').anonymousId === 'anon_web' && !by('visitor').userId, `STRIPE: a DATALYR visitor id is not sent as a userId (got ${by('visitor').userId})`);
   assert(money(by('failed')) === undefined, `STRIPE: a failed payment carries no money (got ${money(by('failed'))})`);
+  assert(by('failed').userId === 'user_1', 'STRIPE: a failed payment belongs to the user of the subscription');
   assert(money(by('started')) === undefined, `STRIPE: a new subscription's price is not a payment (got ${money(by('started'))})`);
 
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILED`);

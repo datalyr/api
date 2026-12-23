@@ -1,15 +1,14 @@
-// FX-047 piece 1: keep events on temporary failures, honour Retry-After, count what the
+// Keep events on temporary failures, honour Retry-After, count what the
 // queue cap drops, and bound flush()/close(). Mocks global fetch (no real network) and
 // moves Date.now forward instead of sleeping through backoff. Run with: node tests/retry.ts
 //
-// What the ingest worker answers on POST /track (datalyr-v2 infra/cloudflare/ingest/index.js
-// handleServerTrack, main ef756fd42, pinned by infra/cloudflare/tests/ingest-answer-contract.test.js):
+// What the server answers on POST /track:
 //   200                  stored, or a duplicate of an event id it already has (success:false)
 //   400 / 405 / 413      malformed body, missing event name or identity, wrong method, too large: final
 //   401                  no key, over-long key, or a key a healthy lookup refused: final
 //   429 + Retry-After: 1 over 1,000 requests a second for one key: try again
 //   500                  queue outage or unexpected error (the dedup claim is released): try again
-//   503 + Retry-After: 5 its own database failed while checking the key (INGEST_OWN_FAULT_503 on)
+//   503 + Retry-After: 5 it could not check the key: try again
 import { Datalyr } from '../src/index.ts';
 
 let failures = 0;

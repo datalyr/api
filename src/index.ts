@@ -5,8 +5,8 @@ export type DropReason =
   | 'validation_error'   // track/identify/alias/group called with invalid args
   | 'queue_overflow'     // queued + in flight reached maxQueueSize; oldest queued evicted
   | 'permanent_client_error' // a final 4xx other than 401/403 (400, 413, ...), dropped at once
-  | 'auth_refused'       // 401/403: the key was refused (final; counted apart from other 4xx, )
-  | 'max_flush_attempts' // temporary failures lasted longer than maxRetryDuration (; the name is kept for compatibility)
+  | 'auth_refused'       // 401/403: the key was refused (final; counted apart from other 4xx)
+  | 'max_flush_attempts' // temporary failures lasted longer than maxRetryDuration (the name is kept for compatibility)
   | 'close_timeout'      // still queued when close()'s closeTimeout budget expired
   | 'closed';            // track() called after close()
 
@@ -122,11 +122,10 @@ const SDK_VERSION = '1.4.0'; // keep in sync with package.json
 // not keep one flush running forever).
 const MAX_DRAIN_PASSES = 12;
 
-// what the ingest worker's answers mean (datalyr-v2 infra/cloudflare/ingest,
-// handleServerTrack). 2xx = stored (or a duplicate of an id it already has). 400, 405, 413,
-// 415 = this exact request can never succeed: final. 401/403 = a key a healthy lookup refused:
-// final too, because the worker answers 503 (not 401) when its own key check fails
-// (INGEST_OWN_FAULT_503). 408, 429, every 5xx (503 + Retry-After is the worker's "my own
+// What the server's answers mean. 2xx = stored (or a duplicate of an id it already has).
+// 400, 405, 413, 415 = this exact request can never succeed: final. 401/403 = a key a healthy lookup refused:
+// final too, because the server answers 503 (not 401) when its own key check fails.
+// 408, 429, every 5xx (503 + Retry-After is the server's "my own
 // fault, send it again"), a timeout or a network error = temporary: keep the event and retry.
 // Backoff between failed cycles for one event: 1s, 2s, 4s ... capped at 60s, jittered.
 const MAX_CYCLE_BACKOFF_MS = 60_000;
@@ -174,8 +173,8 @@ interface RetryState {
   notBefore: number;
 }
 
-// cap the caller-supplied eventId. Longer ids become pathological Redis keys server-side;
-// overflow is hash-collapsed (deterministic, so redeliveries still dedup) below.
+// cap the caller-supplied eventId. A longer one is hash-collapsed (deterministic, so
+// redeliveries still dedup) below.
 const MAX_EVENT_ID_LENGTH = 256;
 
 export class Datalyr {
@@ -214,8 +213,8 @@ export class Datalyr {
   // flush timer, and close() removes it here (and the listener when the last client closes).
   private static liveClients = new Set<Datalyr>();
   private static exitListener?: () => void;
-  private onError?: (event: TrackEvent, error: Error) => void; // 
-  private onDrop?: (events: TrackEvent[], reason: DropReason) => void; // 
+  private onError?: (event: TrackEvent, error: Error) => void;
+  private onDrop?: (events: TrackEvent[], reason: DropReason) => void;
 
   constructor(config: DatalyrConfig | string) {
     if (typeof config === 'string') {
@@ -270,7 +269,7 @@ export class Datalyr {
     if (!(this.flushTimeout >= 1000)) this.flushTimeout = 30000;
     if (this.flushTimeout > 120_000) this.flushTimeout = 120_000;
     if (!(this.maxRetryDuration >= 60_000)) this.maxRetryDuration = this.maxRetryDuration < 60_000 ? 60_000 : 3_600_000;
-    // At most 24 h, well inside the server's dedup window (DEDUP_TTL_SECONDS, 7 days): a retry
+    // At most 24 h, well inside the server's dedup window (7 days): a retry
     // after it could store twice an event whose earlier attempt the server did accept.
     if (this.maxRetryDuration > 86_400_000) this.maxRetryDuration = 86_400_000;
     // retryLimit: `?? 3` above preserves an explicit 0 (no retries); clamp negatives/NaN.
@@ -469,9 +468,8 @@ export class Datalyr {
       userId: newUserId,
       anonymousId: anon,
       event: '$alias',
-      // Emit BOTH snake_case AND camelCase: the ingest $alias link builder reads
-      // eventData.previousId / eventData.userId (camelCase), so without these keys the
-      // alias has ALWAYS written zero visitor_user_links rows (pre-existing server bug).
+      // Emit BOTH snake_case AND camelCase: the server links the two ids from
+      // previousId / userId (camelCase); the snake_case keys are kept for older readers.
       properties: { new_user_id: newUserId, previous_id: prev, userId: newUserId, previousId: prev }
     });
   }
@@ -537,11 +535,11 @@ export class Datalyr {
     });
   }
 
-  // + caller-supplied idempotency key. Defensive by design — this SDK must never
+  // Caller-supplied idempotency key. Defensive by design — this SDK must never
   // crash the host — so anything that isn't a non-empty string is IGNORED (fresh uuid, same
-  // as omitting it) with a debug warning, never a throw. An over-long id (pathological Redis
-  // key server-side) is collapsed to a DETERMINISTIC sha256-based value so redeliveries of
-  // the same id still map to the same key and dedup.
+  // as omitting it) with a debug warning, never a throw. An over-long id is
+  // collapsed to a DETERMINISTIC sha256-based value so redeliveries of the same id still map
+  // to the same key and dedup.
   private resolveEventId(provided: unknown): string {
     if (typeof provided === 'string' && provided.trim().length > 0) {
       if (provided.length > MAX_EVENT_ID_LENGTH) {
@@ -583,7 +581,7 @@ export class Datalyr {
   }
 
   private enqueue(event: TrackEvent): void {
-    // Memory cap. / queued + in flight never exceeds maxQueueSize. The oldest
+    // Memory cap: queued + in flight never exceeds maxQueueSize. The oldest
     // QUEUED event is evicted; when every held event is in flight, the new one is dropped.
     // Every eviction is counted (getStats()) and reported as ONE summary line per flush
     // cycle, never per event. each also reaches onDrop.
@@ -618,7 +616,7 @@ export class Datalyr {
    * are not dropped. When anything is left unsent, one line says how many.
    */
   async flush(): Promise<FlushResult> {
-    // / / startDrain() returns the drain already running (even when the
+    // startDrain() returns the drain already running (even when the
     // queue is empty because an auto-flush took the events) instead of no-op'ing, and the
     // drain loops so events enqueued meanwhile are sent too.
     await this.drainWithin(this.flushTimeout);
@@ -925,7 +923,7 @@ export class Datalyr {
     return generateAnonymousId();
   }
 
-  // A cancelable delay: . Returns the promise AND a cancel() that clears the underlying
+  // A cancelable delay. Returns the promise AND a cancel() that clears the underlying
   // timer, so a Promise.race that settles via the OTHER arm doesn't leave a live (non-unref'd)
   // timer holding the event loop open until it fires — the exact hang the 1.3.0 unref work
   // fixed and the close() race timer had reintroduced.
@@ -957,13 +955,13 @@ export class Datalyr {
       this.timer = undefined;
     }
 
-    // /2/4: actually DRAIN the queue. The old close() flushed ONCE and raced a hard
+    // Actually DRAIN the queue. The old close() flushed ONCE and raced a hard
     // 5s timeout — one flush isn't enough (it re-queues failures), a no-op flush won if one
     // was in flight, and 5s < worst-case retry (~7s) dropped mid-retry events. Loop flush()
     // (which now drains until the queue empties instead of no-op'ing) until the queue drains
     // or the configurable closeTimeout budget expires.
     //
-    // review H1/H2: each flush() runs the FULL per-event retry chain (retryLimit × timeout
+    // Each flush() runs the FULL per-event retry chain (retryLimit × timeout
     // + backoff) before returning, which would overshoot closeTimeout by multiples and hang
     // on a slow/unresponsive endpoint. So race each flush against the REMAINING budget — a
     // real wall-clock bound. An in-flight flush whose budget expires keeps running in the
@@ -972,7 +970,7 @@ export class Datalyr {
     //
     // the budget + pause timers are CANCELED when their race settles (this.delay), so
     // a won race never leaves a live timer pinning the event loop for up to closeTimeout ms
-    // after close() resolved (proven: close resolved 14ms, process exited 8016ms).
+    // after close() resolved.
     //
     // also loop while a drain is in flight with an EMPTY queue (an auto-flush already
     // took the events). startDrain() returns that drain, so close() waits for its sends — and
@@ -997,7 +995,7 @@ export class Datalyr {
 
     this.closeFinished = true;
 
-    // review M2: stop pinning this client (+ its queue) from the shared beforeExit
+    // Stop pinning this client (+ its queue) from the shared beforeExit
     // listener; the listener itself goes when the last live client closes.
     this.unregisterExitHook();
 

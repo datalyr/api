@@ -814,13 +814,15 @@ export class Datalyr {
   }
 
   private async sendEvent(event: TrackEvent, retryCount = 0): Promise<void> {
+    // The abort timer runs until the answer's body is read, not only until its headers
+    // arrive: a server that sends headers and then stalls used to hold the send, and every
+    // event behind it, for minutes. It is cleared however the send ends, so it never delays
+    // process exit, and before any wait for a retry.
+    let timeoutId: NodeJS.Timeout | undefined;
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+      timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
-      // clear the abort timer on settle (success OR reject). A fetch rejection
-      // (DNS / ECONNRESET / TLS) used to skip clearTimeout, leaving a non-unref'd timer
-      // pending up to `timeout` ms that can delay process exit.
       const response = await fetch(this.host, {
         method: 'POST',
         headers: {
@@ -830,7 +832,7 @@ export class Datalyr {
         },
         body: JSON.stringify(event),
         signal: controller.signal
-      }).finally(() => clearTimeout(timeoutId));
+      });
 
       if (!response.ok) {
         let errorText = '';
@@ -867,7 +869,9 @@ export class Datalyr {
           console.log('[Datalyr] Event sent successfully');
         }
       }
+      clearTimeout(timeoutId);
     } catch (error: any) {
+      clearTimeout(timeoutId);
       // Final answers are decided by the flush layer, never retried here.
       if (error && error.permanent) {
         if (this.debug) {

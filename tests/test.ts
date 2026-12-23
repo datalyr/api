@@ -1,7 +1,10 @@
 // Functional tests for the Node SDK. Mocks global fetch (no real network) and asserts
 // the 1.2.4 fixes. Run with: node tests/test.ts  (Node 23+ strips types).
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { Datalyr } from '../src/index.ts';
+
+const realFetch = globalThis.fetch; // before any test replaces it
 
 let failures = 0;
 function assert(cond: boolean, msg: string): void {
@@ -437,6 +440,28 @@ async function main() {
     assert(errsT.length === 1 && errsT[0].name === 'AbortError', `W14: a hung request is aborted and reaches onError (got ${errsT.map((e) => e.name)})`);
     assert(elT >= 900 && elT < 3000, `W14: the abort fires at the configured timeout (~1000ms, took ${elT}ms)`);
     await dlT.close();
+  }
+
+  // ---- An answer whose body never ends is bounded by `timeout` too (a real server and a real fetch) ----
+  {
+    const server = createServer((_req, res) => { res.writeHead(500); res.write('{'); }); // headers, then silence
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    (globalThis as any).fetch = realFetch;
+    const errsB: string[] = [];
+    const dlB = new Datalyr({ apiKey: 'dk_test', host: `http://127.0.0.1:${(server.address() as any).port}/track`,
+      flushAt: 100, flushInterval: 3_600_000, retryLimit: 0, timeout: 1000, flushTimeout: 4000, closeTimeout: 1000,
+      onError: (_e, err) => errsB.push(err.message) });
+    await dlB.track({ userId: 'u', event: 'stalled_body' });
+    const tB = Date.now();
+    await dlB.flush();
+    const elB = Date.now() - tB;
+    const st = dlB.getStats();
+    assert(elB >= 900 && elB < 3000 && st.inFlight === 0 && st.queued === 1,
+      `BODY: a stalled answer body is given up after \`timeout\` and the event is kept (${elB} ms, queued ${st.queued}, in flight ${st.inFlight})`);
+    assert(errsB.length === 1 && errsB[0].startsWith('Server error: 500'), `BODY: the status still decides what happens (got ${JSON.stringify(errsB)})`);
+    server.closeAllConnections();
+    server.close();
+    await dlB.close();
   }
 
   // ---- W3: per-event warnings log once per instance (then only with debug); hooks still fire ----

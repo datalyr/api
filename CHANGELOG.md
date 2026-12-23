@@ -57,7 +57,8 @@ before you update: visitor counts can go down.
   and `onDrop` when you pass only a `userId`.
 - A numeric `userId` is sent as text.
 - While the server is down (ten temporary failures in a row), the client sends two requests a
-  second, without quick retries, until one gets through. Nothing is dropped sooner.
+  second until one gets through. `flush()` then stops waiting after about 7 seconds with the
+  default `retryLimit`; the events stay queued, as before.
 - Events can arrive in a different order when some sends fail. Each has its own `timestamp`.
 - `onDrop` gets the amount and event id of a purchase that is dropped as invalid.
 - An `onError` hook that edits the event no longer changes what a retry sends.

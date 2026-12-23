@@ -2,7 +2,8 @@
 //
 // If you connect Stripe in DATALYR, you do not need this file: the connection records
 // payments, renewals and refunds itself, and sending them from here too can count them twice.
-// This file records first payments only, not renewals or refunds.
+// This file records payments made through Stripe Checkout only. It does not record renewals,
+// refunds, the first charge after a free trial, or payments taken without Checkout.
 //
 // MONEY: DATALYR reads `value`, `revenue` or `amount` in the properties of any event from
 // your server as money received. Use those names only for a payment that went through, or on
@@ -15,9 +16,11 @@
 // redelivered purchase is counted once instead of double-counting revenue.
 // Also pass `timestamp: event.created` (epoch seconds) so delayed replays land on the
 // day the event actually happened, not the day the retry arrived.
+// Do not resend a payment event older than 7 days: it would count again.
 //
 // IDENTITY: `userId` is YOUR app's user id (the one your client-side identify() uses). Put it
-// in `metadata.userId` when you create the Stripe checkout session or subscription.
+// in `metadata.userId` of the Checkout Session and, for a subscription, also in
+// `subscription_data.metadata.userId`: Stripe does not copy one to the other.
 // Never put the Stripe customer id there. DATALYR links Stripe customers to users through
 // its own Stripe connection; a `stripe` id sent from this SDK is stored on the event but
 // does not link anyone. Keep it in properties if you want to see it on the event.

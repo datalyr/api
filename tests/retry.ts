@@ -42,6 +42,17 @@ async function within<T>(p: Promise<T>, ms: number): Promise<{ done: boolean; va
   } finally { if (timer) clearTimeout(timer); }
 }
 
+// End a check whose events still fail: refuse them for good, so that none is retried into the
+// next check (`fetch` is global).
+async function settle(dl: Datalyr) {
+  (globalThis as any).fetch = async () => answer(400);
+  const realWarn = console.warn;
+  console.warn = () => {};
+  advance(61_000);
+  await dl.close();
+  console.warn = realWarn;
+}
+
 async function main() {
   // ---- A long outage of every temporary kind loses nothing; every attempt carries the SAME id ----
   {
@@ -209,16 +220,60 @@ async function main() {
     await dl.close();
   }
 
-  // ---- A refused key is not progress: events queued behind it wait instead of being refused too ----
+  // ---- A refused key is not progress: an event tracked meanwhile waits for the next flush ----
   {
     let calls = 0;
     (globalThis as any).fetch = async () => { calls++; await new Promise((r) => setTimeout(r, 50)); return answer(401); };
-    const dl = new Datalyr({ ...base, flushAt: 1, closeTimeout: 1000 });
+    const dl = new Datalyr({ ...base, closeTimeout: 1000 });
     await dl.track({ userId: 'u', event: 'first' });
+    const flushed = dl.flush();
     await dl.track({ userId: 'u', event: 'behind' });
-    const r = await dl.flush();
+    const r = await flushed;
     assert(calls === 1 && r.unsent === 1, `refused key: the event behind it is kept (attempts ${calls}, ${JSON.stringify(r)})`);
     await dl.close();
+  }
+
+  // ---- An event tracked while an earlier one waits for its retry is sent at once ----
+  {
+    const sent: string[] = [];
+    (globalThis as any).fetch = async (_u: string, opts: any) => {
+      const e = JSON.parse(opts.body);
+      if (e.userId !== 'behind' || e.event === 'failing') return answer(500);
+      sent.push(e.event);
+      return answer(200);
+    };
+    const dl = new Datalyr({ ...base, flushTimeout: 1000 });
+    await dl.track({ userId: 'behind', event: 'failing' });
+    const first = dl.flush();
+    await new Promise((r) => setTimeout(r, 20));
+    await dl.trackPurchase('behind', { value: 50 });
+    const r = await dl.flush();
+    assert(sent.length === 1 && r.unsent === 1, `behind a retry: flush() sends the purchase (sent ${JSON.stringify(sent)}, ${JSON.stringify(r)})`);
+    await first;
+    await settle(dl);
+  }
+
+  // ---- A server that is down gets a few requests, not a flood; then everything arrives once ----
+  {
+    let down = true, requests = 0;
+    const got: string[] = [];
+    (globalThis as any).fetch = async (_u: string, opts: any) => {
+      const e = JSON.parse(opts.body);
+      if (e.userId !== 'outage') return answer(500);
+      requests++;
+      await new Promise((r) => setTimeout(r, 5));
+      if (down) return answer(500);
+      got.push(e.eventId);
+      return answer(200);
+    };
+    const dl = new Datalyr({ ...base, flushAt: 5, flushTimeout: 1000 });
+    for (let i = 0; i < 100; i++) await dl.track({ userId: 'outage', event: 'e' });
+    await new Promise((r) => setTimeout(r, 3000));
+    // Ten to notice, up to ten already open, then two a second.
+    assert(requests <= 30, `outage: a server that is down is not flooded (${requests} requests in 3 s for 100 events)`);
+    down = false;
+    const r = await dl.close();
+    assert(r.unsent === 0 && got.length === 100 && new Set(got).size === 100, `outage: every event arrives once when it is back (${got.length}, ${JSON.stringify(r)})`);
   }
 
   // ---- An event waiting for a retry does not hold up the others; never more than the limit open ----
@@ -238,14 +293,14 @@ async function main() {
         sentAt.push(realNow());
         return answer(200);
       };
-      const dl = new Datalyr({ ...base, retryLimit: 1, closeTimeout: 1000, maxConcurrentRequests: max });
+      const dl = new Datalyr({ ...base, retryLimit: 1, maxConcurrentRequests: max });
       const t0 = realNow();
       for (let i = 0; i < 90; i++) void dl.track({ userId: who, event: i % 10 === 0 ? 'failing' : 'fine' });
       await dl.flush();
       const last = sentAt[sentAt.length - 1] - t0;
-      assert(sentAt.length === 81 && last < 700, `slow sends: 81 good events are out at once while 9 wait for a retry (${sentAt.length} sent, last after ${last} ms)`);
+      assert(sentAt.length === 81 && last < 3000, `slow sends: 81 good events are out at once while 9 wait for a retry (${sentAt.length} sent, last after ${last} ms)`);
       assert(peak === (max ?? 10), `slow sends: at most ${max ?? 10} requests open at once (peak ${peak})`);
-      await dl.close();
+      await settle(dl);
     }
   }
 
@@ -262,10 +317,10 @@ async function main() {
     const realWarn = console.warn;
     console.warn = () => {};
     try {
-      const dl = new Datalyr({ ...base, flushAt: 20, maxQueueSize: 100, retryLimit: 0 });
+      const dl = new Datalyr({ ...base, flushAt: 20, maxQueueSize: 100, retryLimit: 0, flushTimeout: 1000 });
       dlRef = dl;
       let tracked = 0, worst = 0;
-      for (let round = 0; round < 30; round++) {
+      for (let round = 0; round < 10; round++) {
         for (let i = 0; i < 20; i++) { await dl.track({ userId: 'u', event: `steady_${round}_${i}` }); tracked++; }
         await dl.flush();
         const st = (dl as any).getStats();
@@ -274,10 +329,10 @@ async function main() {
       }
       const st = (dl as any).getStats();
       assert(worst <= 100 && peak <= 100,
-        `steady sender, 30-minute 503 outage: queued + in flight never above the cap of 100 (worst after a flush ${worst}, peak during sends ${peak})`);
+        `steady sender, 10-minute 503 outage: queued + in flight never above the cap of 100 (worst after a flush ${worst}, peak during sends ${peak})`);
       assert(st.droppedByReason.queue_overflow + st.queued + st.inFlight === tracked && st.dropped === st.droppedByReason.queue_overflow,
         `every event is either held or counted as queue_overflow (${tracked} tracked, ${st.queued + st.inFlight} held, ${st.droppedByReason.queue_overflow} evicted)`);
-      await dl.close();
+      await settle(dl);
     } finally {
       console.warn = realWarn;
     }

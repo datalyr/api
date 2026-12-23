@@ -1,6 +1,6 @@
 {
   "name": "@datalyr/api",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "DATALYR Node SDK for server-side event, identity and revenue tracking",
   "main": "dist/index.js",
   "module": "dist/index.mjs",
@@ -22,7 +22,7 @@
   "scripts": {
     "build": "tsup src/index.ts --format cjs,esm --dts --clean",
     "dev": "tsup src/index.ts --format cjs,esm --dts --watch",
-    "test": "node tests/test.ts && node tests/retry.ts",
+    "test": "node tests/test.ts && node tests/retry.ts && node tests/examples.cjs",
     "prepublishOnly": "npm run build"
   },
   "files": [
@@ -43,7 +43,7 @@
   "homepage": "https://docs.datalyr.com/sdk-reference/node",
   "repository": {
     "type": "git",
-    "url": "https://github.com/datalyr/api.git"
+    "url": "git+https://github.com/datalyr/api.git"
   },
   "bugs": {
     "url": "https://github.com/datalyr/api/issues"

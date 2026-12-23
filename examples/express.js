@@ -11,6 +11,11 @@ const datalyr = new Datalyr({
   debug: true
 });
 
+// Replace this with a lookup in your own database.
+async function findOrder(orderId) {
+  return { userId: 'user_123', paid: true, amount: 49.99, products: ['Product A'] };
+}
+
 // Middleware to track API requests
 app.use(async (req, res, next) => {
   // Track API request
@@ -19,10 +24,10 @@ app.use(async (req, res, next) => {
     userId: req.user?.id,
     properties: {
       method: req.method,
-      path: req.path,
-      ip: req.ip,
-      userAgent: req.headers['user-agent']
-    }
+      path: req.path
+    },
+    ip: req.ip,
+    userAgent: req.headers['user-agent']
   });
   next();
 });
@@ -51,26 +56,34 @@ app.post('/api/signup', async (req, res) => {
 
 // Example route: Purchase
 app.post('/api/purchase', async (req, res) => {
-  const { userId, amount, products } = req.body;
+  // Take the amount from your own order, never from the request: anyone can send a request.
+  const { orderId } = req.body;
+  const { userId, paid, amount, products } = await findOrder(orderId);
+  if (!paid) return res.status(409).json({ error: 'This order is not paid.' });
 
   // Record the purchase with its value
   await datalyr.trackPurchase(userId, {
     value: amount,
     currency: 'USD',
     products
+  }, {
+    eventId: `order_${orderId}` // the same order sent twice counts once
   });
 
   res.json({ success: true });
 });
 
-// Graceful shutdown
-process.on('SIGINT', async () => {
-  console.log('Shutting down gracefully...');
-  await datalyr.close();
-  process.exit(0);
-});
-
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
+
+// Graceful shutdown. Hosting platforms and Docker send SIGTERM; Ctrl+C sends SIGINT.
+async function shutdown() {
+  console.log('Shutting down gracefully...');
+  await new Promise((resolve) => server.close(resolve)); // let open requests finish
+  await datalyr.close();
+  process.exit(0);
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

@@ -1,0 +1,88 @@
+name: Release
+
+# A version tag builds the package and hands it to npm for approval. Nothing is public until a
+# maintainer approves the version on npmjs.com with two-factor authentication.
+#
+# Off until the repository variable NPM_RELEASE is "on". See "Release" in CONTRIBUTING.md.
+# No npm token is stored: npm trusts this file in this repository (trusted publishing).
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Runs the repository's code and its development tools, so it gets no right to publish.
+  build:
+    if: vars.NPM_RELEASE == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: .github/release-check.sh "$GITHUB_REF_NAME"
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: npm test
+      - name: Pack
+        id: pack
+        run: |
+          set -euo pipefail
+          mkdir pack-out
+          TARBALL="$(npm pack --pack-destination pack-out --silent | tail -n 1)"
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "pack-out/$TARBALL" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Install the package in an empty project and send events
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/app"
+          cp tests/package.mjs "$RUNNER_TEMP/app/"
+          TARBALL="$PWD/pack-out/${{ steps.pack.outputs.tarball }}"
+          cd "$RUNNER_TEMP/app"
+          npm init -y > /dev/null
+          npm install --ignore-scripts --no-audit --no-fund "$TARBALL"
+          node package.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: pack-out/
+          retention-days: 7
+          if-no-files-found: error
+
+  # Has the right to hand a version to npm, so it runs nothing from the repository.
+  stage:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: npm
+    permissions:
+      id-token: write
+    env:
+      TARBALL: ${{ needs.build.outputs.tarball }}
+      SHA256: ${{ needs.build.outputs.sha256 }}
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm install --global --ignore-scripts npm@11.17.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+      - run: echo "$SHA256  $TARBALL" | sha256sum --check
+      - run: npm stage publish "./$TARBALL" --access public
+      - run: |
+          echo "**$TARBALL** waits for approval on npmjs.com (Staged Packages). SHA-256: \`$SHA256\`" >> "$GITHUB_STEP_SUMMARY"

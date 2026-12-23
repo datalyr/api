@@ -2,7 +2,70 @@
 
 All notable changes to this project will be documented in this file.
 
-## [1.4.0]
+## [1.5.0] - 2026-12-23
+
+No existing call has to change. Read "Every call with only a `userId`" and "Placeholder ids"
+before you update: visitor counts can go down.
+
+### Fixed
+- **Every call with only a `userId` became a new visitor.** The SDK made up a new anonymous
+  id for each call, so one customer's sign-up, purchase and refund looked like several
+  visitors. A call with a `userId` and no `anonymousId` now sends no anonymous id, and
+  DATALYR uses the `userId` as the visitor. An `anonymousId` you pass is always used, as
+  before. Events already stored do not change.
+- **Placeholder ids are no longer sent as a `userId` or `anonymousId`.** Many people share
+  values such as `"0"`, `"null"`, `"undefined"`, `"guest"`, `"anonymous"`, `"test"`,
+  `"demo"`, `"admin"` and `"customer"`. The event is still sent, with a new anonymous id per
+  call and a warning in the log. `alias()` drops a call with one of them as
+  either id, unless you pass an `anonymousId` to use instead of a placeholder previous id. If a
+  real user of yours has such an id, send another one for them.
+- `alias(newUserId, previousId)` no longer adds a made-up anonymous id.
+- **One failing send held up every event behind it**, for up to several seconds per retry,
+  and `flush()` could return without trying them. An event that waits for a retry no longer
+  stops the others.
+- **An event that cannot be written as JSON was retried for an hour.** A `BigInt` or a
+  circular object in `properties` kept failing and held `close()` for its whole
+  `closeTimeout`. It is now dropped at once with `onDrop(events, 'validation_error')`.
+- `trackPurchase()` with a `currency` that is not text, such as `840`, threw. In a call that
+  was not awaited, that ended the Node process. It is now dropped the same way.
+- Changing an object after passing it to `track()` no longer changes the event.
+- **`timeout` did not cover reading the answer.** A server that sent headers and then
+  stalled held that event, and every event queued behind it, for minutes.
+- `flush()` returned without sending events that were queued while the server was refusing
+  an earlier one (a `4xx` other than `401` and `403`).
+- `examples/stripe-webhook.js` sent failed payments and plan prices as `amount`, which
+  DATALYR reads as money received. It also divided yen and other currencies without decimals
+  by 100, recorded checkouts that were not paid yet, and could send a DATALYR visitor id as
+  the `userId`. **If you copied this example, compare your handler with the new one.**
+- `examples/express.js` took the purchase amount from the browser's request. It no longer
+  does.
+- The Express and Stripe examples also close the client on `SIGTERM`, which hosting platforms
+  and Docker send.
+
+### Added
+- `ip` and `userAgent` on `track()` and in the options of `trackPurchase()`, and as a last
+  argument `{ ip, userAgent }` on `identify()` and `page()`. Pass the shopper's own values
+  from the request your server received. A value that is not one public IP
+  address is left out, including loopback, private, link-local and multicast addresses.
+- `maxConcurrentRequests`: how many requests may be open at once (default 10, as before; 1 to
+  100). Raise it, together with `maxQueueSize`, for a server that tracks more than about 100
+  events a second.
+- The `ClientInfo` type.
+
+### Changed
+- `anonymousId` and `properties.anonymous_id` are absent from the event passed to `onError`
+  and `onDrop` when you pass only a `userId`.
+- A numeric `userId` is sent as text.
+- `close()` hands every event without an open request to `onDrop` when its time is up. It used
+  to go on sending some of them in the background.
+- While the server is down (ten temporary failures in a row), the client sends at most two
+  requests a second until one gets through. `flush()` then stops waiting after about 7 seconds with the
+  default `retryLimit`; the events stay queued, as before.
+- Events can arrive in a different order when some sends fail. Each has its own `timestamp`.
+- `onDrop` gets the amount and event id of a purchase that is dropped as invalid.
+- An `onError` hook that edits the event no longer changes what a retry sends.
+
+## [1.4.0] - 2026-11-25
 
 Minor version, not a patch: `flush()` and `close()` now resolve with `{ unsent }`
 instead of `void` (see Changed).

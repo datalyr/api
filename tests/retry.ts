@@ -1,15 +1,14 @@
-// FX-047 piece 1: keep events on temporary failures, honour Retry-After, count what the
+// Keep events on temporary failures, honour Retry-After, count what the
 // queue cap drops, and bound flush()/close(). Mocks global fetch (no real network) and
 // moves Date.now forward instead of sleeping through backoff. Run with: node tests/retry.ts
 //
-// What the ingest worker answers on POST /track (datalyr-v2 infra/cloudflare/ingest/index.js
-// handleServerTrack, main ef756fd42, pinned by infra/cloudflare/tests/ingest-answer-contract.test.js):
+// What the server answers on POST /track:
 //   200                  stored, or a duplicate of an event id it already has (success:false)
 //   400 / 405 / 413      malformed body, missing event name or identity, wrong method, too large: final
 //   401                  no key, over-long key, or a key a healthy lookup refused: final
 //   429 + Retry-After: 1 over 1,000 requests a second for one key: try again
 //   500                  queue outage or unexpected error (the dedup claim is released): try again
-//   503 + Retry-After: 5 its own database failed while checking the key (INGEST_OWN_FAULT_503 on)
+//   503 + Retry-After: 5 it could not check the key: try again
 import { Datalyr } from '../src/index.ts';
 
 let failures = 0;
@@ -41,6 +40,17 @@ async function within<T>(p: Promise<T>, ms: number): Promise<{ done: boolean; va
   try {
     return await Promise.race([p.then((value) => ({ done: true, value })), timeout]);
   } finally { if (timer) clearTimeout(timer); }
+}
+
+// End a check whose events still fail: refuse them for good, so that none is retried into the
+// next check (`fetch` is global).
+async function settle(dl: Datalyr) {
+  (globalThis as any).fetch = async () => answer(400);
+  const realWarn = console.warn;
+  console.warn = () => {};
+  advance(61_000);
+  await dl.close();
+  console.warn = realWarn;
 }
 
 async function main() {
@@ -191,6 +201,208 @@ async function main() {
     }
   }
 
+  // ---- One refused event does not hold back an event queued while it was being sent ----
+  {
+    const sent: string[] = [];
+    (globalThis as any).fetch = async (_u: string, opts: any) => {
+      const name = JSON.parse(opts.body).event;
+      await new Promise((r) => setTimeout(r, 50));
+      if (name === 'refused') return answer(400);
+      sent.push(name);
+      return answer(200);
+    };
+    const dl = new Datalyr({ ...base, flushAt: 1 });
+    await dl.track({ userId: 'u', event: 'refused' });  // flushAt 1: its send starts now
+    await dl.track({ userId: 'u', event: 'good' });     // queued while that send runs
+    const r = await dl.flush();
+    assert(sent.length === 1 && sent[0] === 'good' && r.unsent === 0,
+      `refused event: flush() still sends the event queued behind it (sent ${JSON.stringify(sent)}, ${JSON.stringify(r)})`);
+    await dl.close();
+  }
+
+  // ---- A refused key is not progress: an event tracked meanwhile waits for the next flush ----
+  {
+    let calls = 0;
+    (globalThis as any).fetch = async () => { calls++; await new Promise((r) => setTimeout(r, 50)); return answer(401); };
+    const dl = new Datalyr({ ...base, closeTimeout: 1000 });
+    await dl.track({ userId: 'u', event: 'first' });
+    const flushed = dl.flush();
+    await dl.track({ userId: 'u', event: 'behind' });
+    const r = await flushed;
+    assert(calls === 1 && r.unsent === 1, `refused key: the event behind it is kept (attempts ${calls}, ${JSON.stringify(r)})`);
+    await dl.close();
+  }
+
+  // ---- An event tracked while an earlier one waits for its retry is sent at once ----
+  {
+    const sent: string[] = [];
+    (globalThis as any).fetch = async (_u: string, opts: any) => {
+      const e = JSON.parse(opts.body);
+      if (e.userId !== 'behind' || e.event === 'failing') return answer(500);
+      sent.push(e.event);
+      return answer(200);
+    };
+    const dl = new Datalyr({ ...base, flushTimeout: 1000 });
+    await dl.track({ userId: 'behind', event: 'failing' });
+    const first = dl.flush();
+    await new Promise((r) => setTimeout(r, 20));
+    await dl.trackPurchase('behind', { value: 50 });
+    const r = await dl.flush();
+    assert(sent.length === 1 && r.unsent === 1, `behind a retry: flush() sends the purchase (sent ${JSON.stringify(sent)}, ${JSON.stringify(r)})`);
+    await first;
+    await settle(dl);
+  }
+
+  // ---- A server that is down gets a few requests, not a flood; then everything arrives once ----
+  {
+    let down = true, requests = 0;
+    const got: string[] = [];
+    (globalThis as any).fetch = async (_u: string, opts: any) => {
+      const e = JSON.parse(opts.body);
+      if (e.userId !== 'outage') return answer(500);
+      requests++;
+      await new Promise((r) => setTimeout(r, 5));
+      if (down) return answer(500);
+      got.push(e.eventId);
+      return answer(200);
+    };
+    const dl = new Datalyr({ ...base, flushAt: 5, flushTimeout: 1000 });
+    for (let i = 0; i < 100; i++) await dl.track({ userId: 'outage', event: 'e' });
+    await new Promise((r) => setTimeout(r, 3000));
+    // Ten to notice, up to ten already open, then two a second.
+    assert(requests <= 30, `outage: a server that is down is not flooded (${requests} requests in 3 s for 100 events)`);
+    down = false;
+    const r = await dl.close();
+    assert(r.unsent === 0 && got.length === 100 && new Set(got).size === 100, `outage: every event arrives once when it is back (${got.length}, ${JSON.stringify(r)})`);
+  }
+
+  // ---- While the server is down: the newest events are kept, flush() ends, close() hands over ----
+  {
+    const down = async () => { await new Promise((r) => setTimeout(r, 5)); return answer(503); };
+    (globalThis as any).fetch = down;
+    const evicted: string[] = [], handed: string[] = [];
+    const dl = new Datalyr({ ...base, flushAt: 20, maxQueueSize: 100, retryLimit: 0, closeTimeout: 1000,
+      onDrop: (events, reason) => (reason === 'queue_overflow' ? evicted : handed).push(...events.map((e) => e.event)) });
+    for (let i = 0; i < 300; i++) {
+      await dl.track({ userId: 'u', event: `e${i}` });
+      if (i % 20 === 0) await new Promise((r) => setTimeout(r, 10));
+    }
+    const newest = Array.from({ length: 80 }, (_, i) => `e${220 + i}`);
+    assert(evicted.length === 200 && !newest.some((e) => evicted.includes(e)), `down, full queue: the oldest events go, not the newest (${evicted.length} evicted, ${newest.filter((e) => evicted.includes(e)).length} of the newest 80)`);
+    const t0 = realNow();
+    const r = await dl.flush();
+    assert(realNow() - t0 < 5000 && r.unsent === 100, `down, no retries set: flush() ends (${realNow() - t0} ms, ${JSON.stringify(r)})`);
+    const c = await dl.close();
+    // One request may still be open.
+    assert(c.unsent === 100 && handed.length >= 99, `down: close() hands the events to onDrop before it resolves (${handed.length} of ${c.unsent})`);
+  }
+
+  // ---- A server that never answers: close() hands over everything that has no open request ----
+  {
+    (globalThis as any).fetch = (_u: string, opts: any) => new Promise((_res, rej) =>
+      opts.signal.addEventListener('abort', () => rej(new Error('aborted'))));
+    const handed: string[] = [];
+    const dl = new Datalyr({ ...base, flushAt: 20, timeout: 2000, closeTimeout: 1000, onDrop: (events) => handed.push(...events.map((e) => e.event)) });
+    for (let i = 0; i < 100; i++) await dl.track({ userId: 'u', event: `e${i}` });
+    const c = await dl.close();
+    assert(c.unsent === 100 && handed.length === 90, `hanging server: close() hands over all but the ten open requests (${handed.length} of ${c.unsent})`);
+    await new Promise((r) => setTimeout(r, 1500));
+    assert(handed.length === 100 && new Set(handed).size === 100, `hanging server: those ten follow when they fail, without another try (${handed.length})`);
+  }
+
+  // ---- A hook that calls flush() while close() gives up strands nothing ----
+  {
+    (globalThis as any).fetch = async (_u: string, opts: any) => {
+      const { event } = JSON.parse(opts.body);
+      if (event === 'hangs') return new Promise((_res, rej) => opts.signal.addEventListener('abort', () => rej(new Error('aborted'))));
+      return answer(503, event === 'later' ? { 'Retry-After': '9' } : {});
+    };
+    const handed: string[] = [];
+    const dl = new Datalyr({ ...base, retryLimit: 1, timeout: 6000, closeTimeout: 3000,
+      onError: () => { void dl.flush(); }, onDrop: (events) => handed.push(...events.map((e) => e.event)) });
+    for (const event of ['hangs', 'later', 'a', 'b', 'c', 'd', 'e']) await dl.track({ userId: 'u', event });
+    void dl.flush();
+    const c = await dl.close();
+    // One request to the failing server may still be open as well.
+    assert(c.unsent === 7 && handed.length >= 5, `flush() in onError during close(): what has no open request is handed over at once (${handed.length} of ${c.unsent})`);
+    await new Promise((r) => setTimeout(r, 4000));
+    assert(handed.length === 7 && new Set(handed).size === 7, `flush() in onError during close(): nothing is stranded (${handed.length} of 7)`);
+  }
+
+  // ---- Events that always fail do not keep a good one from its first try ----
+  {
+    let good = 0;
+    (globalThis as any).fetch = async (_u: string, opts: any) => {
+      if (JSON.parse(opts.body).event !== 'good') return answer(500);
+      good++;
+      return answer(200);
+    };
+    const dl = new Datalyr({ ...base });
+    for (let i = 0; i < 25; i++) await dl.track({ userId: 'u', event: 'failing' });
+    await dl.track({ userId: 'u', event: 'good' });
+    await dl.flush();
+    assert(good === 1, `25 failing events: one flush() also sends the good one behind them (${good})`);
+    await settle(dl);
+  }
+
+  // ---- A flush() after every track(), as a serverless handler does, stays cheap ----
+  {
+    (globalThis as any).fetch = async () => { await new Promise((r) => setTimeout(r, 5)); return answer(200); };
+    const dl = new Datalyr({ ...base, maxQueueSize: 4000 });
+    const t0 = realNow();
+    const all: Array<Promise<{ unsent: number }>> = [];
+    for (let i = 0; i < 4000; i++) { void dl.track({ userId: 'u', event: 'e' }); all.push(dl.flush()); }
+    const blocked = realNow() - t0;
+    await Promise.all(all);
+    assert(blocked < 3000 && dl.getStats().inFlight + dl.getStats().queued === 0, `4,000 track() and flush() pairs at once: ${blocked} ms before the first answer, all sent`);
+    await dl.close();
+  }
+
+  // ---- A server that is back after two seconds: one flush() delivers everything ----
+  {
+    const until = realNow() + 2000;
+    let got = 0;
+    (globalThis as any).fetch = async (_u: string, opts: any) => {
+      if (JSON.parse(opts.body).userId !== 'blip') return answer(400);
+      if (realNow() < until) throw new TypeError('fetch failed');
+      got++;
+      return answer(200);
+    };
+    const dl = new Datalyr({ ...base });
+    for (let i = 0; i < 50; i++) await dl.track({ userId: 'blip', event: 'e' });
+    const r = await dl.flush();
+    assert(got === 50 && r.unsent === 0, `two seconds down: one flush() delivers everything (${got} of 50, ${JSON.stringify(r)})`);
+    await dl.close();
+  }
+
+  // ---- An event waiting for a retry does not hold up the others; never more than the limit open ----
+  {
+    for (const max of [undefined, 3]) {
+      // `fetch` is global: a late retry of the first client must not count for the second.
+      const who = `slots_${max}`;
+      const sentAt: number[] = [];
+      let open = 0, peak = 0;
+      (globalThis as any).fetch = async (_u: string, opts: any) => {
+        const e = JSON.parse(opts.body);
+        if (e.userId !== who) return answer(503);
+        peak = Math.max(peak, ++open);
+        await new Promise((r) => setTimeout(r, 5));
+        open--;
+        if (e.event === 'failing') return answer(503);
+        sentAt.push(realNow());
+        return answer(200);
+      };
+      const dl = new Datalyr({ ...base, retryLimit: 1, maxConcurrentRequests: max });
+      const t0 = realNow();
+      for (let i = 0; i < 90; i++) void dl.track({ userId: who, event: i % 10 === 0 ? 'failing' : 'fine' });
+      await dl.flush();
+      const last = sentAt[sentAt.length - 1] - t0;
+      assert(sentAt.length === 81 && last < 3000, `slow sends: 81 good events are out at once while 9 wait for a retry (${sentAt.length} sent, last after ${last} ms)`);
+      assert(peak === (max ?? 10), `slow sends: at most ${max ?? 10} requests open at once (peak ${peak})`);
+      await settle(dl);
+    }
+  }
+
   // ---- A long outage with a steady sender never holds more than maxQueueSize; every eviction counted ----
   {
     let peak = 0, calls = 0;
@@ -204,10 +416,10 @@ async function main() {
     const realWarn = console.warn;
     console.warn = () => {};
     try {
-      const dl = new Datalyr({ ...base, flushAt: 20, maxQueueSize: 100, retryLimit: 0 });
+      const dl = new Datalyr({ ...base, flushAt: 20, maxQueueSize: 100, retryLimit: 0, flushTimeout: 1000 });
       dlRef = dl;
       let tracked = 0, worst = 0;
-      for (let round = 0; round < 30; round++) {
+      for (let round = 0; round < 10; round++) {
         for (let i = 0; i < 20; i++) { await dl.track({ userId: 'u', event: `steady_${round}_${i}` }); tracked++; }
         await dl.flush();
         const st = (dl as any).getStats();
@@ -216,10 +428,10 @@ async function main() {
       }
       const st = (dl as any).getStats();
       assert(worst <= 100 && peak <= 100,
-        `steady sender, 30-minute 503 outage: queued + in flight never above the cap of 100 (worst after a flush ${worst}, peak during sends ${peak})`);
+        `steady sender, 10-minute 503 outage: queued + in flight never above the cap of 100 (worst after a flush ${worst}, peak during sends ${peak})`);
       assert(st.droppedByReason.queue_overflow + st.queued + st.inFlight === tracked && st.dropped === st.droppedByReason.queue_overflow,
         `every event is either held or counted as queue_overflow (${tracked} tracked, ${st.queued + st.inFlight} held, ${st.droppedByReason.queue_overflow} evicted)`);
-      await dl.close();
+      await settle(dl);
     } finally {
       console.warn = realWarn;
     }

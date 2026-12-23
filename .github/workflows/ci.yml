@@ -57,3 +57,43 @@ jobs:
           path: pack-out/
           retention-days: 7
           if-no-files-found: error
+
+  # The tests above run the TypeScript source, which needs a recent Node. This job installs
+  # the package as a customer does, on every Node version `engines` promises.
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [18, 20, 22, 24, 26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Install the packed package in an empty project
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/app"
+          npm pack --pack-destination "$RUNNER_TEMP" --silent
+          cp tests/package.mjs tests/package-types.ts "$RUNNER_TEMP/app/"
+          cd "$RUNNER_TEMP/app"
+          npm init -y > /dev/null
+          npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/datalyr-api-*.tgz
+      - name: Types load with old and new module resolution
+        run: |
+          TSC="$GITHUB_WORKSPACE/node_modules/.bin/tsc"
+          FLAGS="--noEmit --strict --target ES2020 --types node --typeRoots $GITHUB_WORKSPACE/node_modules/@types"
+          cd "$RUNNER_TEMP/app"
+          "$TSC" $FLAGS --module nodenext --moduleResolution nodenext package-types.ts
+          "$TSC" $FLAGS --module esnext --moduleResolution bundler package-types.ts
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Send events on Node ${{ matrix.node }}
+        working-directory: ${{ runner.temp }}/app
+        run: node package.mjs

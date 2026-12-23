@@ -191,6 +191,37 @@ async function main() {
     }
   }
 
+  // ---- One refused event does not hold back an event queued while it was being sent ----
+  {
+    const sent: string[] = [];
+    (globalThis as any).fetch = async (_u: string, opts: any) => {
+      const name = JSON.parse(opts.body).event;
+      await new Promise((r) => setTimeout(r, 50));
+      if (name === 'refused') return answer(400);
+      sent.push(name);
+      return answer(200);
+    };
+    const dl = new Datalyr({ ...base, flushAt: 1 });
+    await dl.track({ userId: 'u', event: 'refused' });  // flushAt 1: its send starts now
+    await dl.track({ userId: 'u', event: 'good' });     // queued while that send runs
+    const r = await dl.flush();
+    assert(sent.length === 1 && sent[0] === 'good' && r.unsent === 0,
+      `refused event: flush() still sends the event queued behind it (sent ${JSON.stringify(sent)}, ${JSON.stringify(r)})`);
+    await dl.close();
+  }
+
+  // ---- A refused key is not progress: events queued behind it wait instead of being refused too ----
+  {
+    let calls = 0;
+    (globalThis as any).fetch = async () => { calls++; await new Promise((r) => setTimeout(r, 50)); return answer(401); };
+    const dl = new Datalyr({ ...base, flushAt: 1, closeTimeout: 1000 });
+    await dl.track({ userId: 'u', event: 'first' });
+    await dl.track({ userId: 'u', event: 'behind' });
+    const r = await dl.flush();
+    assert(calls === 1 && r.unsent === 1, `refused key: the event behind it is kept (attempts ${calls}, ${JSON.stringify(r)})`);
+    await dl.close();
+  }
+
   // ---- A long outage with a steady sender never holds more than maxQueueSize; every eviction counted ----
   {
     let peak = 0, calls = 0;

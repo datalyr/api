@@ -11,6 +11,11 @@ const datalyr = new Datalyr({
   debug: true
 });
 
+// Replace this with a lookup in your own database.
+async function findOrder(orderId) {
+  return { userId: 'user_123', amount: 49.99, products: ['Product A'] };
+}
+
 // Middleware to track API requests
 app.use(async (req, res, next) => {
   // Track API request
@@ -51,7 +56,8 @@ app.post('/api/signup', async (req, res) => {
 
 // Example route: Purchase
 app.post('/api/purchase', async (req, res) => {
-  const { userId, amount, products } = req.body;
+  // Take the amount from your own order, never from the request: anyone can send a request.
+  const { userId, amount, products } = await findOrder(req.body.orderId);
 
   // Record the purchase with its value
   await datalyr.trackPurchase(userId, {
@@ -63,14 +69,17 @@ app.post('/api/purchase', async (req, res) => {
   res.json({ success: true });
 });
 
-// Graceful shutdown
-process.on('SIGINT', async () => {
-  console.log('Shutting down gracefully...');
-  await datalyr.close();
-  process.exit(0);
-});
-
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
+
+// Graceful shutdown. Hosting platforms and Docker send SIGTERM; Ctrl+C sends SIGINT.
+async function shutdown() {
+  console.log('Shutting down gracefully...');
+  server.close();
+  await datalyr.close();
+  process.exit(0);
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

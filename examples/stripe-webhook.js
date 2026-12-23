@@ -1,19 +1,40 @@
 // Stripe webhook integration example for the DATALYR Node SDK (@datalyr/api)
 //
+// If you connect Stripe in DATALYR, you do not need this file: the connection records
+// payments, renewals and refunds itself, and sending them from here too can count them twice.
+// This file records first payments only, not renewals or refunds.
+//
+// MONEY: DATALYR reads `value`, `revenue` or `amount` in the properties of any event from
+// your server as money received. Use those names only for a payment that went through, or on
+// a `refund` event, where the value is subtracted. A failed payment or a plan price goes
+// under another name (`amount_due`, `plan_price`).
+//
 // IDEMPOTENT REDELIVERY: Stripe delivers webhooks at-least-once — the same event can
 // arrive multiple times (retries, replays from the dashboard). Always pass the Stripe
-// event id as `eventId`: DATALYR de-duplicates on it (6h window), so a
+// event id as `eventId`: DATALYR de-duplicates on it (7-day window), so a
 // redelivered purchase is counted once instead of double-counting revenue.
 // Also pass `timestamp: event.created` (epoch seconds) so delayed replays land on the
 // day the event actually happened, not the day the retry arrived.
 //
-// IDENTITY: `userId` is YOUR app's user id (the one your client-side identify() uses).
+// IDENTITY: `userId` is YOUR app's user id (the one your client-side identify() uses). Put it
+// in `metadata.userId` when you create the Stripe checkout session or subscription.
 // Never put the Stripe customer id there. DATALYR links Stripe customers to users through
 // its own Stripe connection; a `stripe` id sent from this SDK is stored on the event but
 // does not link anyone. Keep it in properties if you want to see it on the event.
 const express = require('express');
 const { Datalyr } = require('@datalyr/api');
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
+
+// Stripe sends amounts in the smallest unit of the currency: 1099 is 10.99 USD, but 500 is
+// 500 JPY. List: https://docs.stripe.com/currencies#zero-decimal
+const ZERO_DECIMAL = ['bif', 'clp', 'djf', 'gnf', 'jpy', 'kmf', 'krw', 'mga', 'pyg', 'rwf', 'vnd', 'vuv', 'xaf', 'xof', 'xpf'];
+const THREE_DECIMAL = ['bhd', 'jod', 'kwd', 'omr', 'tnd'];
+function fromStripeAmount(amount, currency) {
+  if (amount == null) return undefined; // no fixed amount, for example a tiered price
+  const code = String(currency).toLowerCase();
+  if (ZERO_DECIMAL.includes(code)) return amount;
+  return amount / (THREE_DECIMAL.includes(code) ? 1000 : 100);
+}
 
 const app = express();
 const datalyr = new Datalyr({
@@ -41,31 +62,44 @@ app.post('/webhooks/stripe',
 
     // Handle different event types
     switch (event.type) {
+      // A bank transfer completes the checkout before the money arrives; Stripe then sends
+      // the second event once it is paid.
       case 'checkout.session.completed':
+      case 'checkout.session.async_payment_succeeded': {
         const session = event.data.object;
+        if (session.payment_status !== 'paid' || !session.amount_total) break; // nothing was paid
+
+        // client_reference_id can hold a DATALYR visitor id (`anon_...`): that is an
+        // anonymousId, never a userId.
+        const reference = session.client_reference_id;
+        const visitorId = reference?.startsWith('anon_') ? reference : undefined;
 
         // trackPurchase() stamps the canonical `value` field (the server reads the amount as
         // value ?? revenue ?? amount) and validates it's a finite number, so a bad amount is
         // dropped rather than counted as $0. eventId makes redeliveries idempotent (no
         // double-counted revenue); timestamp backdates delayed replays.
         await datalyr.trackPurchase(
-          session.client_reference_id || null,
+          session.metadata?.userId || null,
           {
-            value: session.amount_total / 100,
+            value: fromStripeAmount(session.amount_total, session.currency),
             currency: session.currency,
+            payment_intent_id: session.payment_intent || undefined,
             paymentStatus: session.payment_status,
             stripeSessionId: session.id,
             customerEmail: session.customer_details?.email
           },
           {
+            anonymousId: visitorId,
             eventId: event.id,
             timestamp: event.created
           }
         );
         break;
+      }
 
-      case 'customer.subscription.created':
+      case 'customer.subscription.created': {
         const subscription = event.data.object;
+        const price = subscription.items.data[0].price;
 
         // Track subscription start
         await datalyr.track({
@@ -74,9 +108,9 @@ app.post('/webhooks/stripe',
           eventId: event.id,
           timestamp: event.created,
           properties: {
-            plan: subscription.items.data[0].price.nickname,
-            amount: subscription.items.data[0].price.unit_amount / 100,
-            interval: subscription.items.data[0].price.recurring.interval,
+            plan: price.nickname,
+            plan_price: fromStripeAmount(price.unit_amount, price.currency), // a price, not a payment
+            interval: price.recurring.interval,
             stripeSubscriptionId: subscription.id,
             status: subscription.status
           }
@@ -87,15 +121,16 @@ app.post('/webhooks/stripe',
           await datalyr.identify(
             subscription.metadata.userId,
             {
-              subscriptionStatus: 'active',
-              subscriptionPlan: subscription.items.data[0].price.nickname,
+              subscriptionStatus: subscription.status,
+              subscriptionPlan: price.nickname,
               stripeCustomerId: subscription.customer
             }
           );
         }
         break;
+      }
 
-      case 'customer.subscription.deleted':
+      case 'customer.subscription.deleted': {
         const canceledSub = event.data.object;
 
         // Track cancellation
@@ -122,24 +157,27 @@ app.post('/webhooks/stripe',
           );
         }
         break;
+      }
 
-      case 'invoice.payment_failed':
+      case 'invoice.payment_failed': {
         const invoice = event.data.object;
 
         // Track failed payment
         await datalyr.track({
-          userId: invoice.metadata?.userId,
+          // Stripe copies the subscription's metadata here; older API versions had it one level up.
+          userId: (invoice.parent?.subscription_details ?? invoice.subscription_details)?.metadata?.userId,
           event: 'payment_failed',
           eventId: event.id,
           timestamp: event.created,
           properties: {
-            amount: invoice.amount_due / 100,
+            amount_due: fromStripeAmount(invoice.amount_due, invoice.currency), // not paid, so not `amount`
             currency: invoice.currency,
             attemptCount: invoice.attempt_count,
             stripeInvoiceId: invoice.id
           }
         });
         break;
+      }
 
       default:
         console.log(`Unhandled event type: ${event.type}`);
@@ -151,13 +189,16 @@ app.post('/webhooks/stripe',
 
 // Start server
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Stripe webhook server running on port ${PORT}`);
 });
 
-// Graceful shutdown
-process.on('SIGINT', async () => {
+// Graceful shutdown. Hosting platforms and Docker send SIGTERM; Ctrl+C sends SIGINT.
+async function shutdown() {
   console.log('Shutting down...');
+  await new Promise((resolve) => server.close(resolve)); // let open requests finish
   await datalyr.close();
   process.exit(0);
-});
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

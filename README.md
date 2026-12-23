@@ -27,7 +27,7 @@ The SDK needs Node 18 or later.
 npm install @datalyr/api
 ```
 
-Find your server API key in DATALYR under **Settings → API**. The key starts with `dk_`.
+Find your API key in DATALYR under **Settings → API**. On a server, use a secret key (`sk_`). The write key (`dk_`) works too.
 
 ## Quick start
 
@@ -62,6 +62,17 @@ Keep the API key on your server. Do not put it in browser or app code.
 3. Confirm that a `signup_completed` event arrives within 30 seconds.
 
 If no event arrives, add `debug: true` to the constructor. Then read the process logs.
+
+## Serverless functions
+
+A serverless function can be paused as soon as it returns. Send the queue first, and keep the client open for the next call:
+
+```javascript
+export async function handler(request) {
+  await datalyr.track({ event: 'report_created', userId: request.userId });
+  await datalyr.flush();
+}
+```
 
 ## Set up with an AI agent
 

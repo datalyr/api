@@ -711,10 +711,16 @@ export class Datalyr {
     if (this.drains.size === 0) return;
     const budget = this.delay(ms);
     try {
-      await Promise.race([Promise.all(this.drains), budget.promise]);
+      await Promise.race([this.drainsDone(), budget.promise]);
     } finally {
       budget.cancel();
     }
+  }
+
+  // One by one: Promise.all for each of a thousand flush() calls over a thousand drains would
+  // take a million promises.
+  private async drainsDone(): Promise<void> {
+    for (const drain of [...this.drains]) if (this.drains.has(drain)) await drain;
   }
 
   // Until every event was tried, or the deadline. Events in backoff are not waited for.
@@ -843,7 +849,7 @@ export class Datalyr {
   private retryOrGiveUp(event: TrackEvent, error: any): void {
     const used = this.quickRetries.get(event) ?? 0;
     const retryAfterMs: number | undefined = error.retryAfterMs;
-    if (used >= this.retryLimit || this.isDownForLong() || (retryAfterMs !== undefined && retryAfterMs > MAX_INLINE_WAIT_MS)) {
+    if (this.closeFinished || used >= this.retryLimit || this.isDownForLong() || (retryAfterMs !== undefined && retryAfterMs > MAX_INLINE_WAIT_MS)) {
       this.handleFailure(event, error);
       this.settle(event, false);
       return;
@@ -857,7 +863,7 @@ export class Datalyr {
     const backoffMs = Math.min(Math.pow(2, used) * 1000, 10000) * (0.5 + Math.random() * 0.5); // Max 10s
     const timer = setTimeout(() => {
       this.retrying.delete(event);
-      this.ready.unshift(event);
+      this.ready.push(event); // behind events not tried yet
       this.pump();
     }, Math.max(backoffMs, retryAfterMs === undefined ? 0 : jitterUp(retryAfterMs)));
     this.retrying.set(event, { timer, error });
@@ -875,11 +881,7 @@ export class Datalyr {
     }
     this.retrying.clear();
     if (untried.length === 0) return;
-    if (this.closeFinished) {
-      this.notifyDrop(untried, 'close_timeout');
-    } else {
-      this.queue = [...untried, ...this.queue].sort((a, b) => this.seqOf.get(a)! - this.seqOf.get(b)!);
-    }
+    this.queue = [...untried, ...this.queue].sort((a, b) => this.seqOf.get(a)! - this.seqOf.get(b)!);
     for (const event of untried) this.settle(event, false);
   }
 
@@ -1094,9 +1096,8 @@ export class Datalyr {
       }
     }
 
-    // A server that is down: hand over what still waits for it, below. From a slow one, sends
-    // go on in the background; those that fail reach onDrop then.
-    if (this.isDown()) this.giveBack();
+    // Back to the queue with everything that has no open request, to hand it to onDrop below.
+    this.giveBack();
     this.closeFinished = true;
 
     // review M2: stop pinning this client (+ its queue) from the shared beforeExit

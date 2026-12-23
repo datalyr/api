@@ -125,6 +125,13 @@ const SDK_VERSION = '1.4.0'; // keep in sync with package.json
 // not keep one flush running forever).
 const MAX_DRAIN_PASSES = 12;
 
+// This many temporary failures in a row, with no answer that settles an event between them,
+// and the server is down: from then on one request starts every DOWN_INTERVAL_MS, with no
+// quick retries, until one gets through. Clients must not all press on a server that is
+// trying to come back.
+const DOWN_AFTER_FAILURES = 10;
+const DOWN_INTERVAL_MS = 500;
+
 // what the ingest worker's answers mean (datalyr-v2 infra/cloudflare/ingest,
 // handleServerTrack). 2xx = stored (or a duplicate of an id it already has). 400, 405, 413,
 // 415 = this exact request can never succeed: final. 401/403 = a key a healthy lookup refused:
@@ -194,14 +201,16 @@ export class Datalyr {
   private maxConcurrentRequests: number;
   private openRequests = 0;
   private waitingForSlot: Array<() => void> = []; // sends waiting for a free slot, oldest first
+  private failuresInARow = 0;            // temporary failures since the server last settled an event
+  private nextRequestAt = 0;             // while the server is down: when the next request may start
   private closeTimeout: number;
   private flushTimeout: number;
   private maxRetryDuration: number;
   private timer?: NodeJS.Timeout;
-  private isFlushing: boolean = false;
   private isClosing: boolean = false;
   private closeFinished = false;         // close() has given up; a late transient failure is dropped, not re-queued
-  private currentFlush?: Promise<void>;  // the in-flight drain — callers/close() await this instead of getting a no-op
+  private drains = new Set<Promise<void>>(); // running drains; flush() and close() wait for them
+  private newSinceDrain = 0;             // events tracked since the last drain took the queue
   private closePromise?: Promise<FlushResult>;  // memoized so close() is idempotent under repeat/concurrent calls
   private warnedNoId = false;            // one-time warn for calls with neither userId nor anonymousId
   private warnedClosed = false;          // one-time loud error for track() after close()
@@ -592,12 +601,15 @@ export class Datalyr {
     }
 
     this.queue.push(event);
+    this.newSinceDrain++;
 
     if (this.debug) {
       console.log('[Datalyr] Event queued:', event.event);
     }
 
-    if (this.queue.length >= this.flushAt) {
+    // While a drain runs, count only new events: the queue then also holds events that wait
+    // for a retry, and every track() would look through all of them.
+    if ((this.drains.size > 0 ? this.newSinceDrain : this.queue.length) >= this.flushAt) {
       // Don't await to avoid blocking
       this.startDrain()?.catch(err => {
         if (this.debug) {
@@ -614,9 +626,9 @@ export class Datalyr {
    * are not dropped. When anything is left unsent, one line says how many.
    */
   async flush(): Promise<FlushResult> {
-    // / / startDrain() returns the drain already running (even when the
-    // queue is empty because an auto-flush took the events) instead of no-op'ing, and the
-    // drain loops so events enqueued meanwhile are sent too.
+    // startDrain() also returns the drains already running (even when the queue is empty
+    // because an auto-flush took the events) instead of no-op'ing, and a drain loops so
+    // events enqueued meanwhile are sent too.
     await this.drainWithin(this.flushTimeout);
     this.reportDrops();
     const unsent = this.pendingCount();
@@ -652,20 +664,20 @@ export class Datalyr {
     return earliest;
   }
 
-  // The running drain, or a new one when an event is ready to send; undefined when nothing
-  // is running and nothing is ready.
-  private startDrain(): Promise<void> | undefined {
-    if (this.isFlushing) return this.currentFlush;
-    if (!this.hasReady()) return undefined;
-    this.isFlushing = true;
-    this.currentFlush = this._drain().finally(() => {
-      this.isFlushing = false;
-      this.currentFlush = undefined;
-    });
-    return this.currentFlush;
+  // Start a drain for the events that are ready, next to any that still run: an event
+  // waiting for its retry must not hold up the ones tracked after it. Each drain takes its
+  // events out of the queue at once, so no event is in two, and takeSlot() limits the open
+  // requests of all of them together. Resolves when every running drain is done; undefined
+  // when nothing is running and nothing is ready.
+  private startDrain(): Promise<unknown> | undefined {
+    if (this.hasReady()) {
+      const drain: Promise<void> = this._drain().finally(() => { this.drains.delete(drain); });
+      this.drains.add(drain);
+    }
+    return this.drains.size > 0 ? Promise.all(this.drains) : undefined;
   }
 
-  // Wait for the drain, but never longer than `ms`. A drain still running when the bound
+  // Wait for the drains, but never longer than `ms`. One still running when the bound
   // expires keeps going in the background (it has its own catch), so the caller is bounded.
   private async drainWithin(ms: number): Promise<void> {
     const drain = this.startDrain();
@@ -718,6 +730,7 @@ export class Datalyr {
     const waiting: TrackEvent[] = [];
     for (const e of this.queue) (this.notBefore(e) <= now ? events : waiting).push(e);
     this.queue = waiting;
+    this.newSinceDrain = 0;
     this.inFlight += events.length;
 
     if (this.debug) {
@@ -813,6 +826,15 @@ export class Datalyr {
   private async takeSlot(): Promise<void> {
     if (this.openRequests < this.maxConcurrentRequests) this.openRequests++;
     else await new Promise<void>((resolve) => this.waitingForSlot.push(resolve));
+
+    while (this.failuresInARow >= DOWN_AFTER_FAILURES) {
+      const now = performance.now(); // not Date.now(): a clock that is set back must not stop the sends
+      if (now >= this.nextRequestAt) {
+        this.nextRequestAt = now + DOWN_INTERVAL_MS;
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, this.nextRequestAt - now));
+    }
   }
 
   private freeSlot(): void {
@@ -879,9 +901,11 @@ export class Datalyr {
         }
       }
       clearTimeout(timeoutId);
+      this.failuresInARow = 0;
       this.freeSlot();
     } catch (error: any) {
       clearTimeout(timeoutId);
+      this.failuresInARow = error?.permanent ? 0 : this.failuresInARow + 1;
       this.freeSlot();
       // Final answers are decided by the flush layer, never retried here.
       if (error && error.permanent) {
@@ -892,7 +916,7 @@ export class Datalyr {
       }
 
       // Temporary (5xx / 408 / 429 / timeout / network): quick retries with backoff.
-      if (retryCount < this.retryLimit) {
+      if (retryCount < this.retryLimit && this.failuresInARow < DOWN_AFTER_FAILURES) {
         const retryAfterMs: number | undefined = error?.retryAfterMs;
         // A Retry-After too long to wait out here: hand the event back to the queue, which
         // will not send it before that time.
@@ -990,16 +1014,16 @@ export class Datalyr {
     // after close() resolved (proven: close resolved 14ms, process exited 8016ms).
     //
     // also loop while a drain is in flight with an EMPTY queue (an auto-flush already
-    // took the events). startDrain() returns that drain, so close() waits for its sends — and
+    // took the events). startDrain() returns it, so close() waits for its sends — and
     // their onDrop/onError — instead of resolving at ~0ms.
     const start = Date.now();
     const deadline = start + this.closeTimeout;
-    while ((this.queue.length > 0 || this.isFlushing) && Date.now() < deadline) {
+    while ((this.queue.length > 0 || this.drains.size > 0) && Date.now() < deadline) {
       await this.drainWithin(deadline - Date.now());
       // events remain but none is ready (each is waiting out its backoff or a
       // Retry-After) and nothing is in flight: wait until the first is ready, bounded by the
       // deadline, instead of hot-looping or sending early.
-      if (this.queue.length > 0 && !this.isFlushing && Date.now() < deadline) {
+      if (this.queue.length > 0 && this.drains.size === 0 && Date.now() < deadline) {
         const until = Math.max(this.earliestReadyAt(), Date.now() + 10);
         const pause = this.delay(Math.max(0, Math.min(until, deadline) - Date.now()));
         try {

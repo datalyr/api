@@ -190,6 +190,62 @@ async function main() {
     }
   }
 
+  // ---- One refused event does not hold back an event queued while it was being sent ----
+  {
+    const sent: string[] = [];
+    (globalThis as any).fetch = async (_u: string, opts: any) => {
+      const name = JSON.parse(opts.body).event;
+      await new Promise((r) => setTimeout(r, 50));
+      if (name === 'refused') return answer(400);
+      sent.push(name);
+      return answer(200);
+    };
+    const dl = new Datalyr({ ...base, flushAt: 1 });
+    await dl.track({ userId: 'u', event: 'refused' });  // flushAt 1: its send starts now
+    await dl.track({ userId: 'u', event: 'good' });     // queued while that send runs
+    const r = await dl.flush();
+    assert(sent.length === 1 && sent[0] === 'good' && r.unsent === 0,
+      `refused event: flush() still sends the event queued behind it (sent ${JSON.stringify(sent)}, ${JSON.stringify(r)})`);
+    await dl.close();
+  }
+
+  // ---- A refused key is not progress: events queued behind it wait instead of being refused too ----
+  {
+    let calls = 0;
+    (globalThis as any).fetch = async () => { calls++; await new Promise((r) => setTimeout(r, 50)); return answer(401); };
+    const dl = new Datalyr({ ...base, flushAt: 1, closeTimeout: 1000 });
+    await dl.track({ userId: 'u', event: 'first' });
+    await dl.track({ userId: 'u', event: 'behind' });
+    const r = await dl.flush();
+    assert(calls === 1 && r.unsent === 1, `refused key: the event behind it is kept (attempts ${calls}, ${JSON.stringify(r)})`);
+    await dl.close();
+  }
+
+  // ---- An event waiting for a retry does not hold up the others; never more than the limit open ----
+  {
+    for (const max of [undefined, 3]) {
+      // Counters per client: a late retry of the first one must not count for the second.
+      const sentAt: number[] = [];
+      let open = 0, peak = 0;
+      (globalThis as any).fetch = async (_u: string, opts: any) => {
+        peak = Math.max(peak, ++open);
+        await new Promise((r) => setTimeout(r, 5));
+        open--;
+        if (JSON.parse(opts.body).event === 'failing') return answer(503);
+        sentAt.push(realNow());
+        return answer(200);
+      };
+      const dl = new Datalyr({ ...base, retryLimit: 1, closeTimeout: 1000, maxConcurrentRequests: max });
+      const t0 = realNow();
+      for (let i = 0; i < 90; i++) void dl.track({ userId: 'u', event: i % 10 === 0 ? 'failing' : 'fine' });
+      await dl.flush();
+      const last = sentAt[sentAt.length - 1] - t0;
+      assert(sentAt.length === 81 && last < 700, `slow sends: 81 good events are out at once while 9 wait for a retry (${sentAt.length} sent, last after ${last} ms)`);
+      assert(peak === (max ?? 10), `slow sends: at most ${max ?? 10} requests open at once (peak ${peak})`);
+      await dl.close();
+    }
+  }
+
   // ---- A long outage with a steady sender never holds more than maxQueueSize; every eviction counted ----
   {
     let peak = 0, calls = 0;

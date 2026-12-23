@@ -79,8 +79,9 @@ async function main() {
 
   const byEvent = (n: string) => sent.find((e) => e.event === n);
   assert(sent.length === 6, 'all 6 events sent on flush()');
-  assert(!!byEvent('a').anonymousId && byEvent('a').anonymousId !== byEvent('b').anonymousId,
-    'NODE-6: two identified users get DISTINCT anonymousIds (not one shared/merged id)');
+  assert(!('anonymousId' in byEvent('a')) && !('anonymousId' in byEvent('b')) &&
+    byEvent('a').userId === 'userA' && byEvent('b').userId === 'userB',
+    'NODE-6: two identified users share no id: each event carries only its own userId');
   assert(byEvent('c').anonymousId === 'anon_provided_xyz',
     'NODE-6: a caller-provided anonymousId is honored on track()');
   assert(byEvent('anon_only_1').anonymousId !== byEvent('anon_only_2').anonymousId,
@@ -400,7 +401,105 @@ async function main() {
     await dlW.close();
   }
 
-  // ---- a fetch that throws is transient (onError, re-queued, sent on the next flush) ----
+  // ---- One visitor per user id; the shopper's ip and user agent ----
+  {
+    const out: any[] = [];
+    mockFetch(out);
+    const c = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000 });
+    // The visitor the server stores: the anonymous id, else the user id.
+    const visitor = (e: any) => e.anonymousId || e.userId;
+    const send = async (...calls: Array<() => Promise<void>>) => {
+      out.length = 0;
+      for (const call of calls) await call();
+      await c.flush();
+      return [...out];
+    };
+
+    const one = await send(
+      () => c.track({ userId: 'user_1', event: 'signup' }),
+      () => c.track('user_1', 'legacy_form'),
+      () => c.identify('user_1', { email: 'a@b.co' }),
+      () => c.page('user_1', 'Pricing'),
+      () => c.group('user_1', 'org_1'),
+      () => c.alias('user_1', 'old_id'),
+      () => c.trackPurchase('user_1', { value: 100 }),
+      () => c.track({ userId: 'user_1', event: 'refund', properties: { value: 100 } }),
+    );
+    assert(one.length === 8 && one.every((e) => visitor(e) === 'user_1'),
+      `VISITOR: every method with one userId belongs to one visitor (got ${JSON.stringify(one.map(visitor))})`);
+    assert(one.every((e) => !('anonymousId' in e) && !('anonymous_id' in e.properties)),
+      'VISITOR: no made-up anonymous id is sent next to a userId');
+
+    const numeric = await send(() => c.track({ userId: 42 as any, event: 'x' }), () => c.track(42 as any, 'x'));
+    assert(numeric.length === 2 && numeric.every((e) => e.userId === '42' && !('anonymousId' in e)),
+      'VISITOR: a numeric userId is sent as text');
+
+    const wins = await send(
+      () => c.track({ userId: 'user_1', anonymousId: 'anon_web', event: 'x' }),
+      () => c.identify('user_1', {}, 'anon_web'),
+      () => c.alias('user_1', 'old_id', 'anon_web'),
+      () => c.trackPurchase('user_1', { value: 1 }, { anonymousId: 'anon_web' }),
+    );
+    assert(wins.length === 4 && wins.every((e) => e.anonymousId === 'anon_web' && e.properties.anonymous_id === 'anon_web' && e.userId === 'user_1'),
+      'VISITOR: an explicit anonymousId always wins');
+
+    for (const shared of ['0', 'null', 'NULL', ' guest ', 'undefined', 'anonymous', '-1', '', '   ', null, 0]) {
+      const pair = await send(
+        () => c.track({ userId: shared as any, event: 'x' }),
+        () => c.track({ userId: shared as any, event: 'x' }),
+      );
+      assert(pair.length === 2 && pair.every((e) => !('userId' in e) && /^anon_[0-9a-f-]{36}$/.test(e.anonymousId)) && pair[0].anonymousId !== pair[1].anonymousId,
+        `VISITOR: the shared id ${JSON.stringify(shared)} is not sent, and never becomes one visitor`);
+    }
+
+    const guest = await send(
+      () => c.track('guest', 'x'), () => c.track(0 as any, 'x'), () => c.track(NaN as any, 'x'),
+      () => c.track({ userId: NaN as any, event: 'x' }), () => c.track({ userId: 0 as any, event: 'x' }),
+      () => c.identify('guest', { email: 'a@b.co' }), () => c.page('guest', 'Home'), () => c.group('guest', 'org_1'),
+      () => c.trackPurchase('guest', { value: 1 }), () => c.trackPurchase(0 as any, { value: 1 }),
+      () => c.track({ userId: 'guest', anonymousId: 'null', event: 'x' }),
+    );
+    assert(guest.length === 11 && guest.every((e) => !('userId' in e)) && new Set(guest.map((e) => e.anonymousId)).size === 11,
+      `VISITOR: no method sends 0, NaN or a placeholder as a user id, and none is lost (got ${JSON.stringify(guest.map((e) => [e.userId, e.anonymousId]))})`);
+    assert(!/"(guest|NaN|0|null)"/.test(JSON.stringify(guest)), 'VISITOR: a placeholder is nowhere in the event');
+
+    const kept = await send(() => c.track({ userId: 'guest', anonymousId: 'anon_web', event: 'x' }), () => c.track({ userId: 'user_1', anonymousId: 'null', event: 'x' }));
+    assert(kept[0].anonymousId === 'anon_web' && !('userId' in kept[0]) && kept[1].userId === 'user_1' && !('anonymousId' in kept[1]),
+      'VISITOR: a real id next to a placeholder is kept');
+
+    const aliases = await send(() => c.alias('guest', 'old_id'), () => c.alias('user_1', 'guest'), () => c.alias('user_1', 'guest', 'anon_web'));
+    assert(aliases.length === 1 && aliases[0].userId === 'user_1' && aliases[0].properties.previousId === 'anon_web',
+      'VISITOR: alias() never joins a placeholder to a person');
+
+    const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)';
+    const seen = await send(
+      () => c.track({ userId: 'u', event: 'x', ip: '203.0.113.9', userAgent: UA }),
+      () => c.identify('u', {}, undefined, { ip: '203.0.113.9', userAgent: UA }),
+      () => c.page('u', 'Home', {}, undefined, { ip: '203.0.113.9', userAgent: UA }),
+      () => c.trackPurchase('u', { value: 1 }, { ip: '::ffff:203.0.113.9', userAgent: UA }),
+    );
+    assert(seen.length === 4 && seen.every((e) => e.ip === '203.0.113.9' && e.context.userAgent === UA && e.context.library === '@datalyr/api' && e.context.source === 'api'),
+      `CLIENT: ip and userAgent reach the wire on every method that takes them (got ${JSON.stringify(seen.map((e) => [e.ip, e.context]))})`);
+
+    const bad = await send(
+      ...['0', 'unknown', '203.0.113.9, 10.0.0.1', '', 7].map((ip) => () => c.track({ userId: 'u', event: 'x', ip: ip as any, userAgent: ' ' })),
+      () => c.track({ userId: 'u', event: 'x', ip: '2001:db8::1' }),
+    );
+    assert(bad.slice(0, 5).every((e) => !('ip' in e) && !('userAgent' in e.context)) && bad[5].ip === '2001:db8::1',
+      'CLIENT: a value that is not one IP address, and a blank user agent, are left out; IPv6 is kept');
+
+    const local = ['127.0.0.1', '::1', '10.0.0.5', '172.16.0.1', '172.31.255.255', '192.168.1.4', '169.254.169.254', '100.64.0.1',
+      '0.0.0.0', '255.255.255.255', '224.0.0.1', '::', 'fd00::1', 'fe80::1', 'fe80::1%en0', 'ff02::1', '::ffff:10.0.0.5', '::ffff:127.0.0.1', '::ffff:7f00:1', '::FFFF:0a00:0005'];
+    const priv = await send(...local.map((ip) => () => c.track({ userId: 'u', event: 'x', ip })));
+    assert(priv.length === local.length && priv.every((e) => !('ip' in e)),
+      `CLIENT: loopback, private and reserved addresses are left out (got ${JSON.stringify(priv.map((e) => e.ip))})`);
+    const pub = ['8.8.8.8', '172.15.0.1', '172.32.0.1', '100.128.0.1', '2606:4700:4700::1111'];
+    const ok = await send(...pub.map((ip) => () => c.track({ userId: 'u', event: 'x', ip })));
+    assert(ok.every((e, i) => e.ip === pub[i]), 'CLIENT: public addresses next to those ranges are kept');
+    await c.close();
+  }
+
+  // ---- W14: a fetch that throws is transient (onError, re-queued, sent on the next flush) ----
   {
     let failNet = true;
     const sentN: any[] = [];

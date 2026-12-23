@@ -24,10 +24,10 @@ app.use(async (req, res, next) => {
     userId: req.user?.id,
     properties: {
       method: req.method,
-      path: req.path,
-      ip: req.ip,
-      userAgent: req.headers['user-agent']
-    }
+      path: req.path
+    },
+    ip: req.ip,
+    userAgent: req.headers['user-agent']
   });
   next();
 });

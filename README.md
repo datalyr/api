@@ -53,6 +53,27 @@ await datalyr.trackPurchase('user_123', { value: 49.0, currency: 'USD' });
 await datalyr.close();
 ```
 
+Use the same `userId` your website or app passes to `identify()`. Calls with the same `userId` belong to one visitor. When the person is not signed in, leave `userId` out: placeholders such as `guest` or `0` are not sent. Never use one fixed `userId` for several people: DATALYR treats them as one person.
+
+When a shopper's request triggers the event, pass their IP address and browser too. Ad platforms use them to match the sale:
+
+```javascript
+await datalyr.trackPurchase('user_123', { value: 49.0, currency: 'USD' }, {
+  ip: req.ip,
+  userAgent: req.headers['user-agent'],
+});
+```
+
+Behind a proxy or load balancer, `req.ip` is the proxy's address until you tell your framework which proxy to trust. In Express, set `trust proxy` to match your setup:
+
+```javascript
+app.set('trust proxy', 1); // one proxy in front of your app
+```
+
+Do not use `true` unless your proxy overwrites `X-Forwarded-For`: a visitor could then send any address they like. Loopback and private addresses are left out of the event.
+
+Do not pass them from a webhook: that request comes from the payment provider, not the shopper.
+
 Keep the API key on your server. Do not put it in browser or app code.
 
 ## Check it works

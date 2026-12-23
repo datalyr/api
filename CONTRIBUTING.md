@@ -28,9 +28,9 @@ Use the [issue templates](https://github.com/datalyr/api/issues/new/choose). For
 
 For maintainers. A version tag starts [`release.yml`](.github/workflows/release.yml). It checks the tag, builds and tests the package, and hands it to npm. Nothing is public until a maintainer approves the version on npmjs.com.
 
-Set it up once:
+Set it up once, before the first release that uses it:
 
-1. On npmjs.com, open the settings of `@datalyr/api`. Add a trusted publisher: GitHub Actions, organization `datalyr`, repository `api`, workflow `release.yml`, environment `npm`. Do not allow `npm publish`; staging is always allowed.
+1. On npmjs.com, open the settings of `@datalyr/api`. Add a trusted publisher: GitHub Actions, organization `datalyr`, repository `api`, workflow `release.yml`, environment `npm`. Do not allow `npm publish`; staging is always allowed. Do this on the day of a release: npm deletes the setup when no version is published with it within 2 days.
 2. In this repository, add the environment `npm` and limit it to tags that match `v*`.
 3. Add a rule that only maintainers can create `v*` tags.
 4. Add the repository variable `NPM_RELEASE` with the value `on`.

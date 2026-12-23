@@ -2,7 +2,51 @@
 
 All notable changes to this project will be documented in this file.
 
-## [1.4.0]
+## [1.5.0]
+
+No existing call has to change. Read "Every call with only a `userId`" before you update:
+visitor counts can go down.
+
+### Fixed
+- **Every call with only a `userId` became a new visitor.** The SDK made up a new anonymous
+  id for each call, so one customer's sign-up, purchase and refund looked like several
+  visitors. A call with a `userId` and no `anonymousId` now sends no anonymous id, and
+  DATALYR uses the `userId` as the visitor. An `anonymousId` you pass is always used, as
+  before. Events already stored do not change.
+- A `userId` that many people share (`"0"`, `"null"`, `"guest"`, `"undefined"` and similar)
+  is no longer sent as a user id. The event is still sent, with a new anonymous id per
+  call, so those people never share one visitor or one profile. The same values are ignored
+  as `anonymousId`, and `alias()` ignores them on either side.
+- `alias(newUserId, previousId)` no longer adds a made-up anonymous id.
+- **An event that cannot be written as JSON was retried for an hour.** A `BigInt` or a
+  circular object in `properties` kept failing and held `close()` for its whole
+  `closeTimeout`. It is now dropped at once with `onDrop(events, 'validation_error')`.
+- `trackPurchase()` with a `currency` that is not text, such as `840`, threw. In a call that
+  was not awaited, that ended the Node process. It is now dropped the same way.
+- Changing an object after passing it to `track()` no longer changes the event.
+- **`timeout` did not cover reading the answer.** A server that sent headers and then
+  stalled held that event, and every event queued behind it, for minutes.
+- `flush()` returned without sending events that were queued while the server was refusing
+  an earlier one (a `4xx`).
+- `examples/stripe-webhook.js` sent failed payments and plan prices as `amount`, which
+  DATALYR reads as money received. It also divided yen and other currencies without decimals
+  by 100, recorded checkouts that were not paid yet, and could send a DATALYR visitor id as
+  the `userId`. **If you copied this example, compare your handler with the new one.**
+- The Express and Stripe examples also close the client on `SIGTERM`, which hosting platforms
+  and Docker send.
+
+### Added
+- `ip` and `userAgent` on `track()` and in the options of `trackPurchase()`, and as a last
+  argument `{ ip, userAgent }` on `identify()` and `page()`. Pass the shopper's own values
+  from the request your server received. A value that is not one public IP
+  address is left out, including loopback and private addresses.
+- The `ClientInfo` type.
+
+### Changed
+- `anonymousId` and `properties.anonymous_id` are absent from the event passed to `onError`
+  and `onDrop` when you pass only a `userId`.
+
+## [1.4.0] - 2026-11-25
 
 Minor version, not a patch: `flush()` and `close()` now resolve with `{ unsent }`
 instead of `void` (see Changed).

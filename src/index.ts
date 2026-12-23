@@ -700,19 +700,20 @@ export class Datalyr {
 
   // a single _flush pass snapshots the ready events, so events enqueued during the
   // pass would strand on `await flush()`. Loop passes until nothing is ready or a pass
-  // DELIVERS NOTHING (every event failed: a down endpoint). Progress is measured by
-  // successful sends, not queue length. A failed event waits out its backoff before it is
+  // SETTLES NOTHING (every event failed for now: a down endpoint). Progress is measured by
+  // events delivered or refused for good, not queue length. A failed event waits out its backoff before it is
   // ready again, so this never hot-spins; the hard cap guarantees termination when a
   // producer keeps enqueuing during the drain.
   private async _drain(): Promise<void> {
     for (let pass = 0; this.hasReady() && pass < MAX_DRAIN_PASSES; pass++) {
-      const sent = await this._flush();
-      if (sent === 0) break;
+      const settled = await this._flush();
+      if (settled === 0) break;
     }
   }
 
-  // Returns the number of events SUCCESSFULLY sent this pass, so _drain can tell real
-  // progress from a fully-failing endpoint.
+  // Returns the number of events settled this pass (sent, or refused for good by the
+  // server), so _drain can tell real progress from a fully-failing endpoint. A refused event
+  // counts: the server is up, and the events queued behind it still have to go.
   private async _flush(): Promise<number> {
     // Take the events that are ready; leave those waiting out a backoff in the queue.
     const now = Date.now();
@@ -731,6 +732,7 @@ export class Datalyr {
     // `/batch` endpoint, currently disabled.)
     const batchSize = 10;
     let failed = 0;
+    let refused = 0;
 
     for (let i = 0; i < events.length; i += batchSize) {
       const batch = events.slice(i, i + batchSize);
@@ -741,6 +743,7 @@ export class Datalyr {
             // Settled: no longer in flight before the keep/drop decision (the cap counts it again if kept).
             this.inFlight--;
             failed++;
+            if (err?.permanent) refused++;
             this.handleFailure(event, err);
           })
       );
@@ -751,7 +754,7 @@ export class Datalyr {
       console.error(`[Datalyr] ${failed} events failed to send this flush`);
     }
 
-    return events.length - failed;
+    return events.length - failed + refused;
   }
 
   // keep or drop one event whose send (with its quick retries) failed. The event

@@ -24,7 +24,7 @@ export interface DatalyrConfig {
    *  with maxQueueSize, for a server that tracks more than about 100 events a second. */
   maxConcurrentRequests?: number;
   /** Max ms close() will spend draining the queue before giving up. Default 30000.
-   *  Must be >= worst-case retry time (sendEvent backoff is up to ~7s for 3 retries),
+   *  Must be >= worst-case retry time (the quick retries take up to ~7s for 3 retries),
    *  or close() drops events still mid-retry. */
   closeTimeout?: number;
   /** max ms an explicit `await flush()` waits for sends and their retries. Default
@@ -202,9 +202,8 @@ const SDK_VERSION = '1.4.0'; // keep in sync with package.json
 const MAX_DRAIN_PASSES = 12;
 
 // This many temporary failures in a row, with no answer that settles an event between them,
-// and the server is down: from then on one request starts every DOWN_INTERVAL_MS, with no
-// quick retries, until one gets through. Clients must not all press on a server that is
-// trying to come back.
+// and the server is down: from then on one request starts every DOWN_INTERVAL_MS until one
+// gets through. Clients must not all press on a server that is trying to come back.
 const DOWN_AFTER_FAILURES = 10;
 const DOWN_INTERVAL_MS = 500;
 
@@ -274,10 +273,16 @@ export class Datalyr {
   private retryLimit: number;
   private maxQueueSize: number;
   private maxConcurrentRequests: number;
+  // An event is in exactly one place: `queue`, `ready`, `retrying`, or in an open request.
+  private ready: TrackEvent[] = [];      // taken by a drain, waiting for a free request
+  private retrying = new Map<TrackEvent, { timer: NodeJS.Timeout; error: Error }>(); // waiting out a quick retry
   private openRequests = 0;
-  private waitingForSlot: Array<() => void> = []; // sends waiting for a free slot, oldest first
+  private quickRetries = new WeakMap<TrackEvent, number>(); // quick retries used in this cycle
+  private onSettled = new Map<TrackEvent, (progress: boolean) => void>(); // how a drain hears that its event is done for now
   private failuresInARow = 0;            // temporary failures since the server last settled an event
+  private downSince = 0;                 // when failuresInARow reached DOWN_AFTER_FAILURES
   private nextRequestAt = 0;             // while the server is down: when the next request may start
+  private downTimer?: NodeJS.Timeout;
   private closeTimeout: number;
   private flushTimeout: number;
   private maxRetryDuration: number;
@@ -293,7 +298,6 @@ export class Datalyr {
   private warnedKinds = new Set<string>(); // warnings already logged once on this instance (see warnOnce)
   private retryState = new WeakMap<TrackEvent, RetryState>(); // per-event retry clock; WeakMap → no payload pollution
   private bodyOf = new WeakMap<TrackEvent, string>(); // the JSON to send, written once when the event is tracked
-  private inFlight = 0;                  // events taken from the queue by a pass and not settled yet
   private nextSeq = 0;                   // arrival order, so the cap always evicts the oldest
   private seqOf = new WeakMap<TrackEvent, number>();
   private droppedByReason: Record<DropReason, number> = Object.fromEntries(ALL_DROP_REASONS.map((r) => [r, 0])) as Record<DropReason, number>;
@@ -385,7 +389,7 @@ export class Datalyr {
       client.exitFlushed = true;
       Datalyr.liveClients.delete(client);
       if (client.isClosing || client.queue.length === 0) continue;
-      client.startDrain()?.catch(() => {});
+      void client.drainAll(Date.now() + client.closeTimeout);
     }
     if (Datalyr.liveClients.size === 0) Datalyr.removeExitListener();
   }
@@ -704,15 +708,16 @@ export class Datalyr {
   }
 
   private enqueue(event: TrackEvent): void {
-    // Memory cap: queued + in flight never exceeds maxQueueSize. The oldest
-    // QUEUED event is evicted; when every held event is in flight, the new one is dropped.
+    // Memory cap: the events held never exceed maxQueueSize. The oldest one that has not been
+    // tried in this cycle is evicted; when there is none, the new one is dropped.
     // Every eviction is counted (getStats()) and reported as ONE summary line per flush
     // cycle, never per event. each also reaches onDrop.
     this.seqOf.set(event, this.nextSeq++);
-    if (this.queue.length + this.inFlight >= this.maxQueueSize) {
-      const dropped = this.queue.length > 0 ? this.queue.shift()! : event;
+    if (this.pendingCount() >= this.maxQueueSize) {
+      const dropped = this.takeOldest() ?? event;
       this.retryState.delete(dropped);
       this.notifyDrop([dropped], 'queue_overflow');
+      this.settle(dropped, false);
       if (dropped === event) return;
     }
 
@@ -726,12 +731,7 @@ export class Datalyr {
     // While a drain runs, count only new events: the queue then also holds events that wait
     // for a retry, and every track() would look through all of them.
     if ((this.drains.size > 0 ? this.newSinceDrain : this.queue.length) >= this.flushAt) {
-      // Don't await to avoid blocking
-      this.startDrain()?.catch(err => {
-        if (this.debug) {
-          console.error('[Datalyr] Auto-flush error:', err);
-        }
-      });
+      this.startDrain(); // not awaited: track() never waits for the network
     }
   }
 
@@ -742,9 +742,8 @@ export class Datalyr {
    * are not dropped. When anything is left unsent, one line says how many.
    */
   async flush(): Promise<FlushResult> {
-    // startDrain() also returns the drains already running (even when the queue is empty
-    // because an auto-flush took the events) instead of no-op'ing, and a drain loops so
-    // events enqueued meanwhile are sent too.
+    // Also waits for drains already running (an auto-flush may have taken the events), and a
+    // drain loops, so events tracked meanwhile are sent too.
     await this.drainWithin(this.flushTimeout);
     this.reportDrops();
     const unsent = this.pendingCount();
@@ -758,11 +757,21 @@ export class Datalyr {
   getStats(): DatalyrStats {
     const droppedByReason = { ...this.droppedByReason };
     const dropped = ALL_DROP_REASONS.reduce((n, r) => n + droppedByReason[r], 0);
-    return { queued: this.queue.length, inFlight: this.inFlight, dropped, droppedByReason };
+    return { queued: this.queue.length, inFlight: this.inFlight(), dropped, droppedByReason };
   }
 
   private pendingCount(): number {
-    return this.queue.length + this.inFlight;
+    return this.queue.length + this.inFlight();
+  }
+
+  private inFlight(): number {
+    return this.ready.length + this.retrying.size + this.openRequests;
+  }
+
+  private takeOldest(): TrackEvent | undefined {
+    if (this.queue.length === 0) return this.ready.shift();
+    if (this.ready.length === 0) return this.queue.shift();
+    return this.seqOf.get(this.queue[0])! < this.seqOf.get(this.ready[0])! ? this.queue.shift() : this.ready.shift();
   }
 
   private notBefore(event: TrackEvent): number {
@@ -780,30 +789,31 @@ export class Datalyr {
     return earliest;
   }
 
-  // Start a drain for the events that are ready, next to any that still run: an event
+  // Start a drain for the events that may be sent now, next to any that still run: an event
   // waiting for its retry must not hold up the ones tracked after it. Each drain takes its
-  // events out of the queue at once, so no event is in two, and takeSlot() limits the open
-  // requests of all of them together. Resolves when every running drain is done; undefined
-  // when nothing is running and nothing is ready.
-  private startDrain(): Promise<unknown> | undefined {
-    if (this.hasReady()) {
-      const drain: Promise<void> = this._drain().finally(() => { this.drains.delete(drain); });
-      this.drains.add(drain);
-    }
-    return this.drains.size > 0 ? Promise.all(this.drains) : undefined;
+  // events out of the queue at once, so no event is in two.
+  private startDrain(): void {
+    if (!this.hasReady()) return;
+    const drain: Promise<void> = this._drain().finally(() => { this.drains.delete(drain); });
+    this.drains.add(drain);
   }
 
-  // Wait for the drains, but never longer than `ms`. One still running when the bound
-  // expires keeps going in the background (it has its own catch), so the caller is bounded.
+  // Start what is ready and wait for every running drain, but never longer than `ms`. A drain
+  // still running when the bound expires keeps going in the background.
   private async drainWithin(ms: number): Promise<void> {
-    const drain = this.startDrain();
-    if (!drain) return;
+    this.startDrain();
+    if (this.drains.size === 0) return;
     const budget = this.delay(ms);
     try {
-      await Promise.race([drain.catch(() => {}), budget.promise]);
+      await Promise.race([Promise.all(this.drains), budget.promise]);
     } finally {
       budget.cancel();
     }
+  }
+
+  // Until every event was tried, or the deadline. Events in backoff are not waited for.
+  private async drainAll(deadline: number): Promise<void> {
+    while (this.hasReady() && Date.now() < deadline) await this.drainWithin(deadline - Date.now());
   }
 
   // one line for the drops since the last report, never one per event.
@@ -842,40 +852,129 @@ export class Datalyr {
   private async _flush(): Promise<number> {
     // Take the events that are ready; leave those waiting out a backoff in the queue.
     const now = Date.now();
-    const events: TrackEvent[] = [];
     const waiting: TrackEvent[] = [];
-    for (const e of this.queue) (this.notBefore(e) <= now ? events : waiting).push(e);
+    const sends: Array<Promise<boolean>> = [];
+    for (const e of this.queue) {
+      if (this.notBefore(e) > now) { waiting.push(e); continue; }
+      this.ready.push(e);
+      sends.push(new Promise((resolve) => this.onSettled.set(e, resolve)));
+    }
     this.queue = waiting;
     this.newSinceDrain = 0;
-    this.inFlight += events.length;
 
     if (this.debug) {
-      console.log(`[Datalyr] Flushing ${events.length} events`);
+      console.log(`[Datalyr] Flushing ${sends.length} events`);
     }
 
-    // One POST per event, at most maxConcurrentRequests open at once (see takeSlot). Every
-    // event starts as soon as a slot is free. They used to go in groups of ten that waited
-    // for their slowest member, so one event waiting for a retry held up all behind it.
-    let failed = 0;
-    let refused = 0;
+    this.pump();
+    const settled = await Promise.all(sends);
+    return settled.filter(Boolean).length;
+  }
 
-    await Promise.all(events.map(event =>
-      this.sendEvent(event).then(
-        () => { this.inFlight--; this.retryState.delete(event); },
-        (err: any) => {
-          // Settled: no longer in flight before the keep/drop decision (the cap counts it again if kept).
-          this.inFlight--;
-          failed++;
-          if (err?.permanent && !err.auth) refused++;
-          this.handleFailure(event, err);
-        })
-    ));
-
-    if (failed > 0 && this.debug) {
-      console.error(`[Datalyr] ${failed} events failed to send this flush`);
+  // Open a request for each ready event, one POST per event, up to maxConcurrentRequests at
+  // once. Events used to go in groups of ten that waited for their slowest member, so one
+  // event waiting for a retry held up all behind it.
+  private pump(): void {
+    while (this.ready.length > 0 && this.openRequests < this.maxConcurrentRequests) {
+      if (this.isDown()) {
+        const now = performance.now(); // not Date.now(): a clock that is set back must not stop the sends
+        if (now < this.nextRequestAt) {
+          this.downTimer ??= setTimeout(() => { this.downTimer = undefined; this.pump(); }, this.nextRequestAt - now);
+          return;
+        }
+        this.nextRequestAt = now + DOWN_INTERVAL_MS;
+      }
+      this.openRequests++;
+      void this.send(this.ready.shift()!);
     }
+  }
 
-    return events.length - failed + refused;
+  private isDown(): boolean {
+    return this.failuresInARow >= DOWN_AFTER_FAILURES;
+  }
+
+  // The server has been down for as long as one event's quick retries take. A drain (and so
+  // flush()) then stops waiting for it, and events go back to the queue.
+  private isDownForLong(): boolean {
+    return this.isDown() && performance.now() - this.downSince >= (Math.pow(2, this.retryLimit) - 1) * 1000;
+  }
+
+  private settle(event: TrackEvent, progress: boolean): void {
+    this.quickRetries.delete(event);
+    this.onSettled.get(event)?.(progress);
+    this.onSettled.delete(event);
+  }
+
+  // One request for one event, and what its answer means. Never rejects.
+  private async send(event: TrackEvent): Promise<void> {
+    let error: any;
+    try {
+      await this.post(event);
+    } catch (e: any) {
+      error = e instanceof Error ? e : new Error(String(e));
+    }
+    this.openRequests--;
+
+    if (!error) {
+      this.failuresInARow = 0;
+      this.retryState.delete(event);
+      this.settle(event, true);
+    } else if (error.permanent) {
+      // A refused event is progress: the server is up. A refused key is not.
+      this.failuresInARow = 0;
+      this.handleFailure(event, error);
+      this.settle(event, !error.auth);
+    } else {
+      if (++this.failuresInARow === DOWN_AFTER_FAILURES) this.downSince = performance.now();
+      this.retryOrGiveUp(event, error);
+      if (this.isDownForLong()) this.giveBack();
+    }
+    this.pump();
+  }
+
+  // Temporary failure (5xx / 408 / 429 / timeout / network): a few quick retries with backoff,
+  // then back to the queue. A Retry-After too long to wait out here goes there at once.
+  private retryOrGiveUp(event: TrackEvent, error: any): void {
+    const used = this.quickRetries.get(event) ?? 0;
+    const retryAfterMs: number | undefined = error.retryAfterMs;
+    if (used >= this.retryLimit || this.isDownForLong() || (retryAfterMs !== undefined && retryAfterMs > MAX_INLINE_WAIT_MS)) {
+      this.handleFailure(event, error);
+      this.settle(event, false);
+      return;
+    }
+    this.quickRetries.set(event, used + 1);
+    if (this.debug) {
+      console.log(`[Datalyr] Retrying event (attempt ${used + 1}/${this.retryLimit})`);
+    }
+    // full jitter so many SDK instances don't retry in lockstep against a
+    // recovering server; never sooner than the server's Retry-After.
+    const backoffMs = Math.min(Math.pow(2, used) * 1000, 10000) * (0.5 + Math.random() * 0.5); // Max 10s
+    const timer = setTimeout(() => {
+      this.retrying.delete(event);
+      this.ready.unshift(event);
+      this.pump();
+    }, Math.max(backoffMs, retryAfterMs === undefined ? 0 : jitterUp(retryAfterMs)));
+    this.retrying.set(event, { timer, error });
+  }
+
+  // Everything that waits for a request goes back to the queue: those that failed with their
+  // backoff, those not tried yet as they were.
+  private giveBack(): void {
+    const untried = this.ready;
+    this.ready = [];
+    for (const [event, { timer, error }] of this.retrying) {
+      clearTimeout(timer);
+      this.handleFailure(event, error);
+      this.settle(event, false);
+    }
+    this.retrying.clear();
+    if (untried.length === 0) return;
+    if (this.closeFinished) {
+      this.notifyDrop(untried, 'close_timeout');
+    } else {
+      this.queue = [...untried, ...this.queue].sort((a, b) => this.seqOf.get(a)! - this.seqOf.get(b)!);
+    }
+    for (const event of untried) this.settle(event, false);
   }
 
   // keep or drop one event whose send (with its quick retries) failed. The event
@@ -924,47 +1023,21 @@ export class Datalyr {
     const retryAfter = typeof err?.retryAfterMs === 'number' ? jitterUp(err.retryAfterMs) : 0;
     state.notBefore = now + Math.max(backoff, retryAfter);
     this.retryState.set(event, state);
-    // Back in arrival order, so the oldest go first and the cap evicts the oldest.
+    // Back in arrival order, so the oldest go first and the cap evicts the oldest. Its place
+    // under the cap was never given away.
     const seq = this.seqOf.get(event) ?? -1;
     let at = this.queue.length;
     while (at > 0 && (this.seqOf.get(this.queue[at - 1]) ?? -1) > seq) at--;
     this.queue.splice(at, 0, event);
-    // a re-queued event counts against the cap like a new one.
-    while (this.queue.length + this.inFlight > this.maxQueueSize && this.queue.length > 0) {
-      const evicted = this.queue.shift()!;
-      this.retryState.delete(evicted);
-      this.notifyDrop([evicted], 'queue_overflow');
-    }
   }
 
-  // Wait until fewer than maxConcurrentRequests are open. A slot is held for one request
-  // only, never while an event waits to be retried.
-  private async takeSlot(): Promise<void> {
-    if (this.openRequests < this.maxConcurrentRequests) this.openRequests++;
-    else await new Promise<void>((resolve) => this.waitingForSlot.push(resolve));
-
-    while (this.failuresInARow >= DOWN_AFTER_FAILURES) {
-      const now = performance.now(); // not Date.now(): a clock that is set back must not stop the sends
-      if (now >= this.nextRequestAt) {
-        this.nextRequestAt = now + DOWN_INTERVAL_MS;
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, this.nextRequestAt - now));
-    }
-  }
-
-  private freeSlot(): void {
-    const next = this.waitingForSlot.shift();
-    if (next) next(); // the slot passes on, so openRequests does not change
-    else this.openRequests--;
-  }
-
-  private async sendEvent(event: TrackEvent, retryCount = 0): Promise<void> {
-    await this.takeSlot();
+  // Send one event. Rejects with what the answer means: `permanent` (never send it again),
+  // `auth` (refused key), `retryAfterMs`.
+  private async post(event: TrackEvent): Promise<void> {
     // The abort timer runs until the answer's body is read, not only until its headers
     // arrive: a server that sends headers and then stalls used to hold the send, and every
     // event behind it, for minutes. It is cleared however the send ends, so it never delays
-    // process exit, and before any wait for a retry.
+    // process exit.
     let timeoutId: NodeJS.Timeout | undefined;
     try {
       const controller = new AbortController();
@@ -1016,39 +1089,8 @@ export class Datalyr {
           console.log('[Datalyr] Event sent successfully');
         }
       }
+    } finally {
       clearTimeout(timeoutId);
-      this.failuresInARow = 0;
-      this.freeSlot();
-    } catch (error: any) {
-      clearTimeout(timeoutId);
-      this.failuresInARow = error?.permanent ? 0 : this.failuresInARow + 1;
-      this.freeSlot();
-      // Final answers are decided by the flush layer, never retried here.
-      if (error && error.permanent) {
-        if (this.debug) {
-          console.error('[Datalyr] Not retrying now:', error.message);
-        }
-        throw error;
-      }
-
-      // Temporary (5xx / 408 / 429 / timeout / network): quick retries with backoff.
-      if (retryCount < this.retryLimit && this.failuresInARow < DOWN_AFTER_FAILURES) {
-        const retryAfterMs: number | undefined = error?.retryAfterMs;
-        // A Retry-After too long to wait out here: hand the event back to the queue, which
-        // will not send it before that time.
-        if (retryAfterMs !== undefined && retryAfterMs > MAX_INLINE_WAIT_MS) throw error;
-        if (this.debug) {
-          console.log(`[Datalyr] Retrying event (attempt ${retryCount + 1}/${this.retryLimit})`);
-        }
-        // full jitter so many SDK instances don't retry in lockstep against a
-        // recovering server; never sooner than the server's Retry-After.
-        const backoffMs = Math.min(Math.pow(2, retryCount) * 1000, 10000); // Max 10s
-        const jittered = backoffMs * (0.5 + Math.random() * 0.5);
-        await new Promise(resolve => setTimeout(resolve, Math.max(jittered, retryAfterMs === undefined ? 0 : jitterUp(retryAfterMs))));
-        return this.sendEvent(event, retryCount + 1);
-      }
-
-      throw error;
     }
   }
 
@@ -1056,11 +1098,7 @@ export class Datalyr {
     this.timer = setInterval(() => {
       if (!this.isClosing) {
         this.reportDrops();
-        this.startDrain()?.catch(err => {
-          if (this.debug) {
-            console.error('[Datalyr] Timer flush error:', err);
-          }
-        });
+        this.startDrain();
       }
     }, this.flushInterval);
 
@@ -1130,7 +1168,7 @@ export class Datalyr {
     // after close() resolved.
     //
     // also loop while a drain is in flight with an EMPTY queue (an auto-flush already
-    // took the events). startDrain() returns it, so close() waits for its sends — and
+    // took the events), so close() waits for its sends — and
     // their onDrop/onError — instead of resolving at ~0ms.
     const start = Date.now();
     const deadline = start + this.closeTimeout;
@@ -1150,6 +1188,9 @@ export class Datalyr {
       }
     }
 
+    // A server that is down: hand over what still waits for it, below. From a slow one, sends
+    // go on in the background; those that fail reach onDrop then.
+    if (this.isDown()) this.giveBack();
     this.closeFinished = true;
 
     // Stop pinning this client (+ its queue) from the shared beforeExit
@@ -1159,7 +1200,7 @@ export class Datalyr {
     this.reportDrops();
     const unsent = this.pendingCount();
     if (unsent > 0) {
-      console.warn(`[Datalyr] close(): ${unsent} event(s) undelivered after ~${Date.now() - start}ms (budget ${this.closeTimeout}ms): ${this.queue.length} queued, ${this.inFlight} still in flight.`);
+      console.warn(`[Datalyr] close(): ${unsent} event(s) undelivered after ~${Date.now() - start}ms (budget ${this.closeTimeout}ms): ${this.queue.length} queued, ${this.inFlight()} still in flight.`);
     }
     if (this.queue.length > 0) {
       const undelivered = [...this.queue];

@@ -4,7 +4,7 @@ Thank you for helping to improve the DATALYR Node SDK.
 
 ## Run the checks
 
-The CI workflow runs these commands on Node 22 and 24, then installs the packed package on Node 18, 20, 22 and 24 and sends events with it (`tests/package.mjs`). Run them before you open a pull request.
+The CI workflow runs these commands on Node 22 and 24, then installs the packed package on Node 18 to 26 and sends events with it (`tests/package.mjs`). Run them before you open a pull request.
 
 ```bash
 npm ci

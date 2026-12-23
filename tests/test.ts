@@ -499,7 +499,7 @@ async function main() {
     await c.close();
   }
 
-  // ---- W14: a fetch that throws is transient (onError, re-queued, sent on the next flush) ----
+  // ---- a fetch that throws is transient (onError, re-queued, sent on the next flush) ----
   {
     let failNet = true;
     const sentN: any[] = [];
@@ -568,7 +568,7 @@ async function main() {
     assert(out[1].properties.currency === 'EUR', 'SNAPSHOT: a text currency is still sent in capitals');
   }
 
-  // ---- W14: a fetch that never answers is aborted after `timeout` ms ----
+  // ---- a fetch that never answers is aborted after `timeout` ms ----
   {
     (globalThis as any).fetch = (_url: string, opts: any) => new Promise((_res, rej) => {
       opts.signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })));
@@ -612,8 +612,8 @@ async function main() {
     await dlB.close();
   }
 
-  // ---- W3: per-event warnings log once per instance (then only with debug); hooks still fire ----
-  // Send-side drops (here a final 400) are reported by FX-047's summary: ONE line per flush
+  // ---- per-event warnings log once per instance (then only with debug); hooks still fire ----
+  // Send-side drops (here a final 400) are reported by the flush summary: ONE line per flush
   // cycle, never one per event. Validation drops use warnOnce: one line per kind.
   {
     const warns: string[] = [];

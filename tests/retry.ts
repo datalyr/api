@@ -276,6 +276,44 @@ async function main() {
     assert(r.unsent === 0 && got.length === 100 && new Set(got).size === 100, `outage: every event arrives once when it is back (${got.length}, ${JSON.stringify(r)})`);
   }
 
+  // ---- While the server is down: the newest events are kept, flush() ends, close() hands over ----
+  {
+    const down = async () => { await new Promise((r) => setTimeout(r, 5)); return answer(503); };
+    (globalThis as any).fetch = down;
+    const evicted: string[] = [], handed: string[] = [];
+    const dl = new Datalyr({ ...base, flushAt: 20, maxQueueSize: 100, retryLimit: 0, closeTimeout: 1000,
+      onDrop: (events, reason) => (reason === 'queue_overflow' ? evicted : handed).push(...events.map((e) => e.event)) });
+    for (let i = 0; i < 300; i++) {
+      await dl.track({ userId: 'u', event: `e${i}` });
+      if (i % 20 === 0) await new Promise((r) => setTimeout(r, 10));
+    }
+    const newest = Array.from({ length: 80 }, (_, i) => `e${220 + i}`);
+    assert(evicted.length === 200 && !newest.some((e) => evicted.includes(e)), `down, full queue: the oldest events go, not the newest (${evicted.length} evicted, ${newest.filter((e) => evicted.includes(e)).length} of the newest 80)`);
+    const t0 = realNow();
+    const r = await dl.flush();
+    assert(realNow() - t0 < 5000 && r.unsent === 100, `down, no retries set: flush() ends (${realNow() - t0} ms, ${JSON.stringify(r)})`);
+    const c = await dl.close();
+    // One request may still be open.
+    assert(c.unsent === 100 && handed.length >= 99, `down: close() hands the events to onDrop before it resolves (${handed.length} of ${c.unsent})`);
+  }
+
+  // ---- A server that is back after two seconds: one flush() delivers everything ----
+  {
+    const until = realNow() + 2000;
+    let got = 0;
+    (globalThis as any).fetch = async (_u: string, opts: any) => {
+      if (JSON.parse(opts.body).userId !== 'blip') return answer(400);
+      if (realNow() < until) throw new TypeError('fetch failed');
+      got++;
+      return answer(200);
+    };
+    const dl = new Datalyr({ ...base });
+    for (let i = 0; i < 50; i++) await dl.track({ userId: 'blip', event: 'e' });
+    const r = await dl.flush();
+    assert(got === 50 && r.unsent === 0, `two seconds down: one flush() delivers everything (${got} of 50, ${JSON.stringify(r)})`);
+    await dl.close();
+  }
+
   // ---- An event waiting for a retry does not hold up the others; never more than the limit open ----
   {
     for (const max of [undefined, 3]) {

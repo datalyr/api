@@ -224,35 +224,21 @@ export class Datalyr {
   private onDrop?: (events: TrackEvent[], reason: DropReason) => void; // 
 
   constructor(config: DatalyrConfig | string) {
-    if (typeof config === 'string') {
-      this.apiKey = config;
-      this.host = 'https://ingest.datalyr.com/track';
-      this.debug = false;
-      this.flushAt = 20;
-      this.flushInterval = 10000;
-      this.timeout = 10000;
-      this.retryLimit = 3;
-      this.maxQueueSize = 1000;
-      this.maxConcurrentRequests = 10;
-      this.closeTimeout = 30000;
-      this.flushTimeout = 30000;
-      this.maxRetryDuration = 3_600_000;
-    } else {
-      this.apiKey = config.apiKey;
-      this.host = config.host || 'https://ingest.datalyr.com/track';
-      this.debug = config.debug || false;
-      this.flushAt = config.flushAt || 20;
-      this.flushInterval = config.flushInterval || 10000;
-      this.timeout = config.timeout || 10000;
-      this.retryLimit = config.retryLimit ?? 3;
-      this.maxQueueSize = config.maxQueueSize || 1000;
-      this.maxConcurrentRequests = config.maxConcurrentRequests || 10;
-      this.closeTimeout = config.closeTimeout ?? 30000;
-      this.flushTimeout = config.flushTimeout ?? 30000;
-      this.maxRetryDuration = config.maxRetryDuration ?? 3_600_000;
-      this.onError = typeof config.onError === 'function' ? config.onError : undefined;
-      this.onDrop = typeof config.onDrop === 'function' ? config.onDrop : undefined;
-    }
+    if (typeof config === 'string') config = { apiKey: config };
+    this.apiKey = config.apiKey;
+    this.host = config.host || 'https://ingest.datalyr.com/track';
+    this.debug = config.debug || false;
+    this.flushAt = config.flushAt || 20;
+    this.flushInterval = config.flushInterval || 10000;
+    this.timeout = config.timeout || 10000;
+    this.retryLimit = config.retryLimit ?? 3;
+    this.maxQueueSize = config.maxQueueSize || 1000;
+    this.maxConcurrentRequests = config.maxConcurrentRequests || 10;
+    this.closeTimeout = config.closeTimeout ?? 30000;
+    this.flushTimeout = config.flushTimeout ?? 30000;
+    this.maxRetryDuration = config.maxRetryDuration ?? 3_600_000;
+    this.onError = typeof config.onError === 'function' ? config.onError : undefined;
+    this.onDrop = typeof config.onDrop === 'function' ? config.onDrop : undefined;
 
     if (!this.apiKey) {
       throw new Error('Datalyr API key is required');

@@ -56,8 +56,10 @@ before you update: visitor counts can go down.
 - `anonymousId` and `properties.anonymous_id` are absent from the event passed to `onError`
   and `onDrop` when you pass only a `userId`.
 - A numeric `userId` is sent as text.
-- While the server is down (ten temporary failures in a row), the client sends two requests a
-  second until one gets through. `flush()` then stops waiting after about 7 seconds with the
+- `close()` hands every event without an open request to `onDrop` when its time is up. It used
+  to go on sending some of them in the background.
+- While the server is down (ten temporary failures in a row), the client sends at most two
+  requests a second until one gets through. `flush()` then stops waiting after about 7 seconds with the
   default `retryLimit`; the events stay queued, as before.
 - Events can arrive in a different order when some sends fail. Each has its own `timestamp`.
 - `onDrop` gets the amount and event id of a purchase that is dropped as invalid.

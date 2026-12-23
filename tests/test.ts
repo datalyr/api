@@ -140,13 +140,13 @@ async function main() {
     'alias(): emits camelCase previousId/userId (the keys ingest reads to write the link)');
   await dla.close();
 
-  // ---- review M3: retryLimit:0 is honored (not coerced to 3 by `|| 3`) ----
+  // ---- retryLimit: 0 means no retries ----
   let calls0 = 0;
   (globalThis as any).fetch = async () => { calls0++; return { ok: false, status: 503, statusText: 'x', text: async () => '' }; };
   const dl0 = new Datalyr({ apiKey: 'dk_test', flushAt: 100, flushInterval: 3_600_000, retryLimit: 0, closeTimeout: 1000 });
   await dl0.track({ userId: 'u', event: 'e' });
   await dl0.flush();
-  assert(calls0 === 1, `review M3: retryLimit:0 honored — 1 attempt, no retries (got ${calls0}; would be 4 if coerced to 3)`);
+  assert(calls0 === 1, `retryLimit: 0: one attempt, no retries (got ${calls0})`);
   await dl0.close();
 
   // ---- caller-supplied eventId is the wire event id (webhook idempotency) ----

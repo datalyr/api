@@ -146,16 +146,14 @@ instead of `void` (see Changed).
 ### Fixed
 - The `SDK_VERSION` sent in `context.library.version` and the `User-Agent` was stuck at `1.3.1` through the 1.3.2 release; it now matches the package version.
 
-## [1.3.2] - 2026-07-25
+## [1.3.2] - 2026-07-26
 
 ### Changed
-- **`engines.node` raised to `>=18.0.0`.** The SDK calls global `fetch` and
-  `AbortController`; Node 16 and earlier provide neither and the SDK fails at the first
-  send. `engines` nonetheless declared `>=14.17.0`, so npm installed it silently on
-  runtimes that cannot run it and the failure surfaced at the first event instead of at
-  install time. The field was corrected in the tree on 2026-07-25 but the tree was still
-  version 1.3.1, identical to what was published — so the correction could not reach
-  anyone. This release is what ships it.
+- **`engines.node` raised to `>=18.0.0`.** The SDK calls global `fetch` and `AbortController`;
+  Node 16 and earlier provide neither and the SDK fails at the first send. `engines`
+  nonetheless declared `>=14.17.0`, so npm installed it silently on runtimes that cannot run
+  it and the failure surfaced at the first event instead of at install time. This release
+  ships the correction.
 
 ### Fixed
 - **README documented the fixed bug as live.** It stated that `engines.node` "states
@@ -166,15 +164,14 @@ instead of `void` (see Changed).
 ## [1.3.1] - 2026-07-12
 
 ### Added
-- **`schema_version` envelope stamp.** Every event's context now carries
-  `schema_version: 1`, the first canonical envelope version shared across the SDK fleet,
-  so the server can key on one version marker.
-- **`eventId` on `TrackOptions` (webhook idempotency).** The ingest server de-duplicates
-  on the event id (6h window), but `track()` always minted a fresh UUID — so at-least-once
-  webhook redeliveries (Stripe, Shopify, …) were counted as new events, double-counting
-  revenue. Pass the source event id (e.g. Stripe `event.id`) and redeliveries dedup
-  server-side. Invalid/empty values are ignored (UUID fallback + debug warning), never a
-  throw. Omitted → unchanged behavior (fresh UUID).
+- **`schema_version` envelope stamp.** Every event's context now carries `schema_version: 1`,
+  the same in all DATALYR SDKs, so DATALYR can tell which format an event has.
+- **`eventId` on `TrackOptions` (webhook idempotency).** DATALYR drops a repeated event id,
+  but `track()` always minted a fresh UUID — so at-least-once webhook redeliveries (Stripe,
+  Shopify, …) were counted as new events, double-counting revenue. Pass the source event id
+  (e.g. Stripe `event.id`) and redeliveries dedup server-side. Invalid/empty values are
+  ignored (UUID fallback + debug warning), never a throw. Omitted → unchanged behavior (fresh
+  UUID).
 - **`timestamp` on `TrackOptions`.** `track()` hardcoded "now", so delayed webhook
   replays landed on the wrong day. Accepts ISO string, `Date`, or numeric epoch (values
   < 1e12 are treated as epoch seconds — e.g. Stripe `event.created`); normalized to
@@ -189,11 +186,10 @@ instead of `void` (see Changed).
   exceptions are swallowed and can never crash the SDK.
 
 ### Fixed
-- **`close()` hung the process up to `closeTimeout` (~30s) after resolving.** The
-  drain loop's `Promise.race` budget/pause timers were never cleared, so a won race left a
-  live timer pinning the event loop — reintroducing the exact exit-hang the 1.3.0 unref work
-  fixed. Timers are now canceled when their race settles (proven: process exits ~4ms after
-  `close()` instead of ~8s).
+- **`close()` hung the process up to `closeTimeout` (~30s) after resolving.** The drain loop's
+  `Promise.race` budget/pause timers were never cleared, so a leftover timer kept the process
+  alive, the same exit hang that 1.3.0 had fixed. Timers are now canceled, and the process
+  exits right after `close()`.
 - **`await flush()` did not guarantee a drain.** If a flush was already in flight it
   returned that promise, which had snapshotted the queue **before** later events — so the
   serverless `track(); track(); await flush()` pattern stranded the second event. `flush()`
@@ -208,37 +204,34 @@ instead of `void` (see Changed).
   failure. `408`/`429` are now correctly treated as **transient** (retried), not permanent.
 - **`track()` after `close()` was silently dropped.** It now logs one loud error and
   fires `onDrop('closed')`; `close()` is idempotent under repeat/concurrent calls.
-- **Over-long `eventId`.** A pathological caller id became a pathological server-side
-  key; ids over 256 chars are now collapsed to a deterministic hash (redeliveries of the same
-  id still dedup).
-- **`page(userId, name)` left `page_url` blank server-side** — the pageview now falls back to
-  the page name for `properties.url` when no url is given.
+- **Over-long `eventId`.** Ids over 256 characters are now replaced by a hash that is always
+  the same for the same id, so redeliveries still count once.
+- **`page(userId, name)` recorded no page URL.** Without a url, `properties.url` is now the
+  page name (changed again in 1.4.0).
 
 ## [1.3.0] - 2026-06-03
 
 ### Fixed
-- **Cross-user identity contamination (critical for multi-user servers).** A single
-  long-lived process no longer stamps every id-less event with one shared `anonymousId`
-  (the ingest identity-resolution merged that into a single identity, cross-linking
-  distinct users' traits). Each call without a `userId`/`anonymousId` now gets a FRESH
-  anonymous id, and `getAnonymousId()` now returns a NEW id each call. **Behavior change**
-  — pass a per-user/session `anonymousId` to stitch a given user's events.
+- **Cross-user identity contamination (critical for multi-user servers).** A single long-lived
+  process no longer stamps every id-less event with one shared `anonymousId` (DATALYR then
+  treated different users as one person). Each call without a `userId`/`anonymousId` now gets
+  a FRESH anonymous id, and `getAnonymousId()` now returns a NEW id each call. **Behavior
+  change** — pass a per-user/session `anonymousId` to stitch a given user's events.
 - **Shutdown data loss.** `close()` now drains the queue (loops flush until empty or
   `closeTimeout`) instead of a single flush racing a hard 5s timeout; `flush()` awaits an
   in-flight flush instead of silently no-op'ing, so re-queued failures actually resend.
   Each flush is raced against the remaining budget, so a slow/failing endpoint can't make
   `close()` overshoot `closeTimeout` or hang (important for serverless time limits).
-- **`alias()` now actually links** `previous_id → user_id`. It emitted only snake_case
-  `previous_id`/`new_user_id`, but the ingest `$alias` link builder reads camelCase
-  `previousId`/`userId` — so alias had silently written zero links. It now emits both.
+- **`alias()` now actually links** `previous_id → user_id`. It sent only
+  `previous_id`/`new_user_id`, but DATALYR reads `previousId`/`userId`, so no link was made.
+  It now sends both.
 - **Retry pressure.** Permanently-failing events are dropped (with a warning) after 10
   failed flush cycles instead of cycling at the queue front forever; backoff is jittered.
-- **Reliability.** `flushInterval` is validated (0/negative no longer busy-loops the
-  timer); ids use `crypto.randomUUID` unconditionally (was a weak `Math.random` fallback
-  on Node <19 — and eventId is the server dedup key, imported from `node:crypto`); the
-  request abort-timer is cleared on fetch error, not just success; queue-overflow drops
-  are surfaced in production; the `beforeExit` listener is removed on `close()` (was
-  leaking the instance per process for per-request client construction).
+- **Reliability.** `flushInterval` is validated (0/negative no longer busy-loops the timer);
+  ids use `crypto.randomUUID` unconditionally (it fell back to `Math.random` before Node 19);
+  the request abort-timer is cleared on fetch error, not just success; queue-overflow drops
+  are surfaced in production; the `beforeExit` listener is removed on `close()` (was leaking
+  the instance per process for per-request client construction).
 
 ### Added
 - `anonymousId` argument on `identify` / `alias` / `page` / `group`.
@@ -247,15 +240,12 @@ instead of `void` (see Changed).
   `await close()` for guaranteed delivery).
 
 ### Note
-- "Batching" is a 10-wide concurrency window, not a single batched HTTP request (one POST
-  per event); the `/batch` endpoint is not used.
+- "Batching" means up to 10 requests at once, one per event.
 
 ## [1.2.3] - 2026-03-20
 
-(entry added later)
-
 ### Added
-- `eventId` (a UUID) on every event, so the ingest server can de-duplicate.
+- `eventId` (a UUID) on every event, so DATALYR counts a repeated event once.
 - `User-Agent: @datalyr/api/<version>` header on every request.
 - `alias()` for linking identities (`$alias` events).
 
@@ -264,8 +254,6 @@ instead of `void` (see Changed).
 - `group()` sends traits as flat properties instead of nesting them under `traits`.
 
 ## [1.2.2] - 2026-03-20
-
-(entry added later)
 
 ### Fixed
 - Events are sent to `https://ingest.datalyr.com/track` instead of `api.datalyr.com`,
@@ -283,7 +271,7 @@ instead of `void` (see Changed).
 ## [1.2.0] - 2026-01-01
 
 ### Changed
-- Version bump for ecosystem consistency across all Datalyr SDKs
+- Version bump for ecosystem consistency across all DATALYR SDKs
 
 ## [1.1.0] - 2025-09-04
 
@@ -297,23 +285,11 @@ instead of `void` (see Changed).
 - track() now supports both legacy (userId, event, properties) and new object signature
 - identify() now supports both legacy and new object signature with anonymousId
 
-## [1.0.4] - 2025-08-19
+## [1.0.1] to [1.0.4] - 2025-08-18 and 2025-08-19
 
-(entry added later) Published to npm; no source history was kept for this version.
+Published to npm; no source history was kept for these versions.
 
-## [1.0.3] - 2025-08-19
-
-(entry added later) Published to npm; no source history was kept for this version.
-
-## [1.0.2] - 2025-08-18
-
-(entry added later) Published to npm; no source history was kept for this version.
-
-## [1.0.1] - 2025-08-18
-
-(entry added later) Published to npm; no source history was kept for this version.
-
-## [1.0.0] - 2024-12
+## [1.0.0] - 2025-08-18
 
 ### Added
 - Initial release

@@ -224,20 +224,23 @@ async function main() {
   // ---- An event waiting for a retry does not hold up the others; never more than the limit open ----
   {
     for (const max of [undefined, 3]) {
-      // Counters per client: a late retry of the first one must not count for the second.
+      // `fetch` is global: a late retry of the first client must not count for the second.
+      const who = `slots_${max}`;
       const sentAt: number[] = [];
       let open = 0, peak = 0;
       (globalThis as any).fetch = async (_u: string, opts: any) => {
+        const e = JSON.parse(opts.body);
+        if (e.userId !== who) return answer(503);
         peak = Math.max(peak, ++open);
         await new Promise((r) => setTimeout(r, 5));
         open--;
-        if (JSON.parse(opts.body).event === 'failing') return answer(503);
+        if (e.event === 'failing') return answer(503);
         sentAt.push(realNow());
         return answer(200);
       };
       const dl = new Datalyr({ ...base, retryLimit: 1, closeTimeout: 1000, maxConcurrentRequests: max });
       const t0 = realNow();
-      for (let i = 0; i < 90; i++) void dl.track({ userId: 'u', event: i % 10 === 0 ? 'failing' : 'fine' });
+      for (let i = 0; i < 90; i++) void dl.track({ userId: who, event: i % 10 === 0 ? 'failing' : 'fine' });
       await dl.flush();
       const last = sentAt[sentAt.length - 1] - t0;
       assert(sentAt.length === 81 && last < 700, `slow sends: 81 good events are out at once while 9 wait for a retry (${sentAt.length} sent, last after ${last} ms)`);

@@ -17,7 +17,7 @@ npm install @datalyr/api express stripe
 Then run an example:
 
 ```bash
-DATALYR_API_KEY=dk_your_api_key node examples/basic.js
+DATALYR_API_KEY=sk_your_api_key node examples/basic.js
 ```
 
 See the [Node SDK reference](https://docs.datalyr.com/sdk-reference/node) for every method and option.
